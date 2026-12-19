@@ -3,6 +3,7 @@
 # Hermes Agent + Signal, as a Docker Sandboxes kit
 
 [![Docker Sandboxes kit v3](https://img.shields.io/badge/Docker_Sandboxes-kit_v3-2496ED?style=for-the-badge&logo=docker&logoColor=white)](https://docs.docker.com/ai/sandboxes/customize/)
+[![Docker Hardened Images](https://img.shields.io/badge/Docker_Hardened_Images-free_%26_open_source-2496ED?style=for-the-badge&logo=docker&logoColor=white)](https://www.docker.com/products/hardened-images/)
 [![Signal](https://img.shields.io/badge/Signal-ready-3A76F0?style=for-the-badge&logo=signal&logoColor=white)](https://signal.org)
 [![Hermes Agent](https://img.shields.io/badge/Hermes_Agent-Nous_Research-FFD700?style=for-the-badge)](https://hermes-agent.nousresearch.com/)
 [![License: MIT](https://img.shields.io/badge/License-MIT-green?style=for-the-badge)](https://github.com/mcavage/hermes-signal/blob/main/LICENSE)
@@ -72,6 +73,10 @@ Pass with `--kit-arg hermes-signal.<name>=<value>`.
 | `fp-<hash>` | Content fingerprint: Hermes release + base image + this repo's files |
 
 A scheduled GitHub Action rebuilds twice a day (05:23 and 17:23 UTC) when Hermes, the `sbx/shell` base, or this repo changed. It installs the newest Hermes on amd64 and arm64 and checks signal-cli and the CLI flags the kit depends on, and **doesn't publish if the newest Hermes breaks the kit**.
+
+## Built on Docker Hardened Images
+
+The base layer is Docker's `sbx/shell` sandbox template, which is built on [Docker Hardened Images](https://www.docker.com/products/hardened-images/) (Debian 13): minimal, with a signed supply chain and near-zero known CVEs. DHI has been free and open source (Apache 2.0) since December 2025, so no subscription or `dhi.io` login is needed to use this kit. The hardening covers that base; Java, signal-cli and Hermes are added on top of it and get rebuilt on the newest base every 12 hours.
 
 ## What it can reach
 

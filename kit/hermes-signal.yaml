@@ -1,6 +1,6 @@
 # syntax=docker/sandbox-kit:3
 #
-# Hermes Agent + Signal, on Docker Hardened Images.
+# Hermes Agent + Signal, on Docker Hardened Images (via Docker's sbx/shell template).
 #
 # Layout (see ../README.md for the reasoning):
 #   image (base)   Java 25, signal-cli, supervisord, kit scripts   -> rebuilt rarely
@@ -17,6 +17,7 @@ description: >-
 version: "1.1.0"
 licenses: [MIT]
 sourceUrl: https://github.com/mcavage/hermes-signal
+iconUrl: https://raw.githubusercontent.com/mcavage/hermes-signal/main/assets/icon.png
 
 args:
   base:

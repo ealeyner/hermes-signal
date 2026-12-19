@@ -3,6 +3,7 @@
 # hermes-signal base image
 
 [![Docker Sandboxes](https://img.shields.io/badge/Docker_Sandboxes-base_image-2496ED?style=for-the-badge&logo=docker&logoColor=white)](https://docs.docker.com/ai/sandboxes/customize/)
+[![Docker Hardened Images](https://img.shields.io/badge/Docker_Hardened_Images-free_%26_open_source-2496ED?style=for-the-badge&logo=docker&logoColor=white)](https://www.docker.com/products/hardened-images/)
 [![Signal](https://img.shields.io/badge/Signal-signal--cli_0.14-3A76F0?style=for-the-badge&logo=signal&logoColor=white)](https://github.com/AsamK/signal-cli)
 [![Hermes Agent](https://img.shields.io/badge/Hermes_Agent-seeded-FFD700?style=for-the-badge)](https://hermes-agent.nousresearch.com/)
 [![License: MIT](https://img.shields.io/badge/License-MIT-green?style=for-the-badge)](https://github.com/mcavage/hermes-signal/blob/main/LICENSE)
@@ -15,7 +16,7 @@
 
 ## What's inside
 
-- **`docker.io/sbx/shell`** (Docker Hardened Images, Debian 13) pinned by digest at build time: `agent` user, bash, git, uv, CA store
+- **`docker.io/sbx/shell`**, Docker's sandbox template built on [Docker Hardened Images](https://www.docker.com/products/hardened-images/) (Debian 13; DHI is free and open source under Apache 2.0), pinned by digest at build time: `agent` user, bash, git, uv, CA store
 - **Java 25** and **[signal-cli](https://github.com/AsamK/signal-cli) 0.14.x**, checksum-pinned, with the libsignal natives trimmed to the target architecture (aarch64 added from [exquo/signal-libs-build](https://github.com/exquo/signal-libs-build))
 - **supervisord** and the kit's scripts in `/opt/hermes-signal/bin`: gateway and signal-cli programs, credential reconciliation, `hermes-signal` (link / allow / doctor / logs), and the 12-hourly `hermes-autoupdate`
 - **A Hermes seed** at `/opt/hermes-seed`: the current stable [Hermes Agent](https://hermes-agent.nousresearch.com/) release, installed with its browser. It is copied into the sandbox's `~/.hermes` volume on first create, so Hermes owns its checkout and updates itself with `hermes update`

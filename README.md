@@ -1,5 +1,7 @@
 # hermes-signal — Hermes Agent + Signal on Docker Hardened Images
 
+[![Docker Hardened Images](https://img.shields.io/badge/Docker_Hardened_Images-free_%26_open_source-2496ED?style=flat-square&logo=docker&logoColor=white)](https://www.docker.com/products/hardened-images/) [![publish](https://github.com/mcavage/hermes-signal/actions/workflows/publish.yml/badge.svg)](https://github.com/mcavage/hermes-signal/actions/workflows/publish.yml) [![License: MIT](https://img.shields.io/badge/License-MIT-green?style=flat-square)](LICENSE)
+
 A Docker Sandboxes **v3 workload kit** that runs Nous Research's Hermes Agent with:
 - a supervised messaging gateway;
 - Signal connectivity that works;
