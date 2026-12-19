@@ -1,7 +1,9 @@
 name: hub-readme
 
 # Keeps the Docker Hub overview pages in sync with hub/*.md. Separate from
-# `publish` so a docs edit doesn't rebuild 2 x 6 GB of images.
+# `publish` so a docs edit doesn't rebuild 2 x 6 GB of images. Hub only lets a
+# token with repo:admin scope edit descriptions, so this uses its own secret
+# and the publish token stays repo:write.
 
 on:
   push:
@@ -25,10 +27,10 @@ jobs:
       - name: Update repository descriptions
         env:
           HUB_USER: ${{ secrets.DOCKERHUB_USERNAME }}
-          HUB_TOKEN: ${{ secrets.DOCKERHUB_TOKEN }}
+          HUB_TOKEN: ${{ secrets.DOCKERHUB_ADMIN_TOKEN }}
         run: |
           if [ -z "$DOCKERHUB_NAMESPACE" ] || [ -z "$HUB_TOKEN" ]; then
-            echo "::notice::Docker Hub secrets are not configured; skipping."
+            echo "::notice::DOCKERHUB_ADMIN_TOKEN is not set (editing Hub descriptions needs a token with repo:admin scope, which the publish token deliberately lacks); skipping. Run scripts/hub-describe.py by hand instead."
             exit 0
           fi
           scripts/hub-describe.py --login "$HUB_USER" "$HUB_TOKEN"
