@@ -53,17 +53,25 @@ wait_engine() {
 }
 
 gateway_ip() { ip -4 route show default 2>/dev/null | awk '{print $3; exit}'; }
+proxy_url() { echo "${HTTPS_PROXY:-${https_proxy:-}}"; }
+proxy_host() { local p; p="$(proxy_url)"; p="${p#*://}"; p="${p%%/*}"; p="${p##*@}"; echo "${p%:*}"; }
 proxy_port() {
-  local p="${HTTPS_PROXY:-${https_proxy:-}}"
-  p="${p##*:}"; p="${p%%/*}"
+  local p; p="$(proxy_url)"; p="${p##*:}"; p="${p%%/*}"
   [[ "$p" =~ ^[0-9]+$ ]] && echo "$p" || echo 3128
 }
-
+# The IPv4 address the sandbox egress proxy answers on. Local sandboxes name it
+# (gateway.docker.internal, reachable via the default gateway); cloud sandboxes
+# give a literal address (a virtual IP routed via the default gateway).
+proxy_ip() {
+  local h; h="$(proxy_host)"
+  if [[ "$h" =~ ^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$ ]]; then echo "$h"
+  else getent ahostsv4 "$h" 2>/dev/null | awk '{print $1; exit}' | grep . || gateway_ip; fi
+}
 # The containers may talk to each other and to the sandbox egress proxy, and to
 # nothing else: not the internet directly, not the sandbox's own services.
 apply_firewall() {
-  local gw port; gw="$(gateway_ip)"; port="$(proxy_port)"
-  [ -n "$gw" ] || die "cannot determine the sandbox gateway; refusing to start without egress rules"
+  local gw port; gw="$(proxy_ip)"; port="$(proxy_port)"
+  [ -n "$gw" ] || die "cannot determine the egress proxy address; refusing to start without egress rules"
   as_root sh -ec "
     iptables -N HS-FWD 2>/dev/null || true
     iptables -F HS-FWD
@@ -88,7 +96,7 @@ ensure_network() {
 pass_env() { local v; for v in "$@"; do [ -n "${!v+x}" ] && printf -- '-e\n%s\n' "$v"; done; }
 
 common_flags() {
-  local gw; gw="$(gateway_ip)"
+  local gw; gw="$(proxy_ip)"
   printf '%s\n' \
     --init --restart unless-stopped \
     --network "$NET" --add-host "gateway.docker.internal:$gw" \
@@ -142,7 +150,7 @@ create_hermes() {
 
 wait_hermes_ready() {
   local i
-  for i in $(seq 1 60); do
+  for i in $(seq 1 150); do
     docker exec "$HS_HERMES_CTR" supervisorctl -c /etc/hermes-signal/supervisord-hermes.conf pid >/dev/null 2>&1 && return 0
     running "$HS_HERMES_CTR" || break
     sleep 2
@@ -151,16 +159,19 @@ wait_hermes_ready() {
   return 1
 }
 
-# The startup hook and an attaching session can both want the containers at once
-# (first start pulls the image for a minute or two); serialize them.
-lock() {
-  exec 9>/tmp/hermes-containers.lock
-  if ! flock -n 9; then
-    echo "hermes-containers: the containers are being started by another process; waiting ..." >&2
-    flock 9
+# Two locks. up.lock serializes whole starts (the boot hook pulling a ~6 GB image
+# for a few minutes vs. a session that attaches meanwhile). state.lock guards the
+# short create/start step against hermes-python deciding whether the agent's
+# volume is still pristine.
+lock_up() {
+  exec 8>/tmp/hermes-containers-up.lock
+  if ! flock -n 8; then
+    echo "hermes-containers: the containers are still starting (first start pulls the image, a few minutes); waiting ..." >&2
+    flock 8
   fi
 }
-unlock() { exec 9>&-; }
+unlock_all() { exec 8>&- 9>&-; }
+MARKER=/var/lib/hermes-signal/signal-cli/.containers-started   # survives re-creating the sandbox with a retained ~/.hermes volume; the agent cannot reach it
 
 cmd_up() {
   local img; img="$(image)"
@@ -177,18 +188,23 @@ cmd_up() {
   as_root chown 1001:1001 "$SIGNAL_DIR"
   as_root chmod 0700 "$SIGNAL_DIR"
   mkdir -p "$HERMES_HOME/logs"
+  exec 9>/tmp/hermes-containers.lock; flock 9
   docker rm -f "$HS_HERMES_CTR" "$HS_SIGNAL_CTR" >/dev/null 2>&1 || true
   create_signal "$img" || die "could not create the signal container"
   create_hermes "$img" || die "could not create the hermes container"
+  # From here on the agent's volume is no longer pristine: the admin plane must
+  # never run anything from it again (see hermes-python).
+  as_root install -m 0644 /dev/null "$MARKER"
   docker start "$HS_SIGNAL_CTR" >/dev/null || die "could not start the signal container"
   docker start "$HS_HERMES_CTR" >/dev/null || die "could not start the hermes container"
+  exec 9>&-
   # The engine's store is small; drop images nothing uses any more (old kit versions).
   docker image prune -af >/dev/null 2>&1 || true
   wait_hermes_ready && echo "containers up: $HS_SIGNAL_CTR, $HS_HERMES_CTR ($img)"
 }
 
 cmd_ensure() {
-  [ -n "${HS_LOCKED:-}" ] || { lock; HS_LOCKED=1; }
+  [ -n "${HS_LOCKED:-}" ] || { lock_up; HS_LOCKED=1; }
   exists "$HS_HERMES_CTR" && exists "$HS_SIGNAL_CTR" || { cmd_up; return; }
   wait_engine
   running "$HS_SIGNAL_CTR" || docker start "$HS_SIGNAL_CTR" >/dev/null
@@ -198,7 +214,7 @@ cmd_ensure() {
 
 cmd_run_hermes() {
   cmd_ensure >&2
-  unlock
+  unlock_all
   local tty=() cwd="$PWD" e envs=()
   if [ -t 0 ] && [ -t 1 ]; then tty=(-it); elif [ ! -t 0 ]; then tty=(-i); fi
   case "$cwd" in "$WORKSPACE"|"$WORKSPACE"/*|"$HERMES_HOME"|"$HERMES_HOME"/*|"$HOME"|"$HOME"/*) ;; *) cwd="$HOME" ;; esac
@@ -289,7 +305,7 @@ cmd_upgrade() {
 }
 
 case "${1:-status}" in
-  up)         lock; cmd_up ;;
+  up)         lock_up; HS_LOCKED=1; cmd_up ;;
   ensure)     cmd_ensure ;;
   run-hermes) shift; cmd_run_hermes "$@" ;;
   status)     cmd_status ;;
@@ -298,6 +314,6 @@ case "${1:-status}" in
   logs)       shift; cmd_logs "$@" ;;
   shell)      shift; cmd_shell "$@" ;;
   check)      cmd_check ;;
-  upgrade)    shift; lock; cmd_upgrade "$@" ;;
+  upgrade)    shift; lock_up; HS_LOCKED=1; cmd_upgrade "$@" ;;
   *) sed -n '2,/^set -uo/p' "$0" | sed 's/^# \{0,1\}//' | head -n 38; exit 2 ;;
 esac

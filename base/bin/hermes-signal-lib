@@ -44,6 +44,8 @@ env_get() {
 env_set() {
   local key="$1" value="$2" tmp
   mkdir -p "$HERMES_HOME"
+  # The agent can write this directory: never follow a link it planted.
+  [ -L "$HERMES_ENV_FILE" ] && rm -f "$HERMES_ENV_FILE"
   touch "$HERMES_ENV_FILE"
   chmod 600 "$HERMES_ENV_FILE"
   tmp="$(mktemp "$HERMES_ENV_FILE.XXXX")"

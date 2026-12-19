@@ -6,15 +6,33 @@
 # (/opt/hermes-agent/app/.venv/bin/python) before anything else. Hermes here
 # lives in the ~/.hermes volume and its environment directory changes with every
 # `hermes update`, so resolve the newest one at run time.
-# isolation=containers: the sandbox (admin plane) must not execute anything from
-# the volume the agent can write, so run this inside the hermes container instead.
+# isolation=containers: once the hermes container has ever started, the agent has
+# been able to write the volume, so the sandbox (admin plane, owner of the docker
+# socket) must not execute anything from it. Run this inside the container instead.
+# Before that first start the volume is the pristine seed, safe to use directly
+# (the install-phase hook, or the very first boot); the lock makes the decision
+# atomic with the container's creation.
 if [ "${HERMES_SIGNAL_ROLE:-sandbox}" = sandbox ] \
-   && [ "$(cat /etc/hermes-signal/isolation 2>/dev/null)" = containers ] \
-   && docker inspect hs-hermes >/dev/null 2>&1; then
-  envargs=""
-  for v in $(env | sed -n 's/^\(DOCKER_MANAGED_[A-Za-z0-9_]*\)=.*/\1/p'); do envargs="$envargs -e $v"; done
-  # shellcheck disable=SC2086
-  exec docker exec -i $envargs hs-hermes /opt/hermes-agent/app/.venv/bin/python "$@"
+   && [ "$(cat /etc/hermes-signal/isolation 2>/dev/null)" = containers ]; then
+  exec 9>/tmp/hermes-containers.lock
+  flock 9
+  # (the marker sits in the signal data directory, which only root and the signal container can enter)
+  if sudo -n test -e /var/lib/hermes-signal/signal-cli/.containers-started; then
+    exec 9>&-
+    envargs=""
+    for v in $(env | sed -n 's/^\(DOCKER_MANAGED_[A-Za-z0-9_]*\)=.*/\1/p'); do envargs="$envargs -e $v"; done
+    i=0
+    while [ "$i" -lt 150 ]; do
+      if [ "$(docker inspect -f '{{.State.Running}}' hs-hermes 2>/dev/null)" = true ]; then
+        # shellcheck disable=SC2086
+        exec docker exec -i $envargs hs-hermes /opt/hermes-agent/app/.venv/bin/python "$@"
+      fi
+      i=$((i + 1)); sleep 2
+    done
+    echo "hermes-python: the hermes container is not running; refusing to run volume code outside it" >&2
+    exit 1
+  fi
+  # pristine volume: fall through with the lock still held (fd 9 survives exec)
 fi
 home="${HERMES_HOME:-$HOME/.hermes}"
 py="$(ls -tdL "$home"/installs/*/environments/*/venv/bin/python3 2>/dev/null | head -n 1)"

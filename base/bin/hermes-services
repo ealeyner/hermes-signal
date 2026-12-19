@@ -9,7 +9,12 @@ export HOME="${HOME:-/home/agent}"
 # isolation=containers: the containers are the services.
 if [ "$HS_ROLE" = sandbox ] && in_containers; then
   case "${1:-status}" in
-    start)  exec /opt/hermes-signal/bin/hermes-containers up ;;
+    start)
+      # The first start pulls a ~6 GB image (minutes), longer than a cloud
+      # sandbox allows its startup hooks, so detach; the launcher waits for it.
+      setsid -f /opt/hermes-signal/bin/hermes-containers up >>/tmp/hermes-containers.log 2>&1 </dev/null
+      echo "starting the containers in the background (log: /tmp/hermes-containers.log)"
+      exit 0 ;;
     stop)   exec /opt/hermes-signal/bin/hermes-containers down ;;
     *)      exec /opt/hermes-signal/bin/hermes-containers status ;;
   esac
