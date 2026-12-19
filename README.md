@@ -113,6 +113,8 @@ The smoke test boots a sandbox-style first create from the freshly built image a
 
 To turn the publisher on, add `DOCKERHUB_USERNAME` and `DOCKERHUB_TOKEN` (read/write) as Actions secrets, and `DOCKERHUB_NAMESPACE` as a variable if the namespace isn't the username. Without them the workflow says so and does nothing. After the first push, make both Hub repos public (the web console needs that). GitHub pauses scheduled workflows after 60 days without repo activity.
 
+The Docker Hub overview pages are `hub/*.md`; `hub-readme.yml` pushes them whenever they change (`scripts/hub-describe.py` does it by hand).
+
 See [AUDIT.md](AUDIT.md) for how this kit lines up with the current Docker Sandboxes spec.
 
 ## Build, publish, run

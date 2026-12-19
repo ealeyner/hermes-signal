@@ -1,0 +1,34 @@
+name: hub-readme
+
+# Keeps the Docker Hub overview pages in sync with hub/*.md. Separate from
+# `publish` so a docs edit doesn't rebuild 2 x 6 GB of images.
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - hub/**
+      - scripts/hub-describe.py
+      - .github/workflows/hub-readme.yml
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  describe:
+    runs-on: ubuntu-24.04
+    env:
+      DOCKERHUB_NAMESPACE: ${{ vars.DOCKERHUB_NAMESPACE || secrets.DOCKERHUB_USERNAME }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Update repository descriptions
+        env:
+          HUB_USER: ${{ secrets.DOCKERHUB_USERNAME }}
+          HUB_TOKEN: ${{ secrets.DOCKERHUB_TOKEN }}
+        run: |
+          if [ -z "$DOCKERHUB_NAMESPACE" ] || [ -z "$HUB_TOKEN" ]; then
+            echo "::notice::Docker Hub secrets are not configured; skipping."
+            exit 0
+          fi
+          scripts/hub-describe.py --login "$HUB_USER" "$HUB_TOKEN"

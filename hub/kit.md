@@ -1,0 +1,92 @@
+![Hermes Agent](https://raw.githubusercontent.com/NousResearch/hermes-agent/main/assets/banner.png)
+
+# Hermes Agent + Signal, as a Docker Sandboxes kit
+
+[![Docker Sandboxes kit v3](https://img.shields.io/badge/Docker_Sandboxes-kit_v3-2496ED?style=for-the-badge&logo=docker&logoColor=white)](https://docs.docker.com/ai/sandboxes/customize/)
+[![Signal](https://img.shields.io/badge/Signal-ready-3A76F0?style=for-the-badge&logo=signal&logoColor=white)](https://signal.org)
+[![Hermes Agent](https://img.shields.io/badge/Hermes_Agent-Nous_Research-FFD700?style=for-the-badge)](https://hermes-agent.nousresearch.com/)
+[![License: MIT](https://img.shields.io/badge/License-MIT-green?style=for-the-badge)](https://github.com/mcavage/hermes-signal/blob/main/LICENSE)
+
+![amd64 | arm64](https://img.shields.io/badge/platforms-linux%2Famd64_%7C_linux%2Farm64-555)
+![Docker Pulls](https://img.shields.io/docker/pulls/mcavage/hermes-signal)
+[![publish](https://github.com/mcavage/hermes-signal/actions/workflows/publish.yml/badge.svg)](https://github.com/mcavage/hermes-signal/actions/workflows/publish.yml)
+
+An always-on [Hermes Agent](https://hermes-agent.nousresearch.com/) that you can text on **Signal**, running inside a [Docker Sandbox](https://docs.docker.com/ai/sandboxes/). Your model API keys stay on the host and are injected by the sandbox proxy, so the agent never sees them.
+
+## Quick start
+
+```bash
+# 1. Give the sandbox proxy a model key (any of: anthropic, openai, openrouter)
+sbx secret set anthropic
+
+# 2. Run it
+sbx run --name hermes mcavage/hermes-signal:latest
+```
+
+Cloud sandbox: `sbx --cloud secret set anthropic && sbx --cloud run mcavage/hermes-signal:latest`.
+Web console: **New → add a public kit →** `mcavage/hermes-signal:latest`. Pick **Small (2 vCPU / 4 GB)** or larger.
+
+Add your own skills repo with `--kit-arg hermes-signal.skillsRepo=https://github.com/<you>/skills`.
+
+### Link Signal (once, inside the sandbox)
+
+```bash
+sbx exec -it hermes bash
+hermes-signal link +15551234567                 # scan the QR: Signal → Settings → Linked devices
+hermes-signal allow +15551234567,+15557654321   # who may talk to the bot
+hermes-signal doctor                            # end-to-end health check
+```
+
+Link your own number as a secondary device and talk to the bot through **Note to Self**, or use a dedicated number if other people will message it. Without an allowlist, unknown senders get a pairing code instead of an answer.
+
+## What you get
+
+| | |
+|---|---|
+| **Hermes that updates itself** | Lives on a persistent volume as a normal git checkout. A fresh sandbox starts on the release CI last tested, then runs `hermes update --yes` every 12 hours. The gateway restarts itself on the new code. |
+| **A supervised gateway** | There is no systemd in a sandbox, so supervisord runs `hermes gateway run --external-supervisor` and `signal-cli`, and restarts them when Hermes asks (exit 75). |
+| **Signal that works** | signal-cli 0.14 with Java 25 (and the arm64 libsignal build), allowed through the network policy, with JVM proxy settings derived for you. |
+| **Credentials done right** | Proxy-managed Anthropic, OpenAI and OpenRouter keys, reconciled with Hermes's provider auto-detection so the gateway doesn't route to a provider you didn't bind. |
+| **State that survives** | `~/.hermes` is a volume: config, sessions, memories, skills, the Signal account, and Hermes itself. |
+| **Browser tools** | Hermes's Chromium is included. |
+
+## Kit arguments
+
+Pass with `--kit-arg hermes-signal.<name>=<value>`.
+
+| Argument | Default | Meaning |
+|---|---|---|
+| `autoUpdate` | `true` | Run `hermes update --yes` about every 12 hours (`false` to opt out) |
+| `channel` | `stable` | Hermes release channel for the first install (`stable` or `main`; `main` skips the baked-in copy) |
+| `browser` | `true` | Include Hermes's Chromium (`false` skips the baked-in copy and runs the upstream installer) |
+| `provider` / `model` | empty | Pin `model.provider` / `model.default` on every start (empty = auto-pick from bound keys) |
+| `skillsRepo` / `skillsRef` | empty | An [agentskills.io](https://agentskills.io) repo mounted into Hermes, fast-forwarded on each start if clean |
+
+## Tags
+
+| Tag | |
+|---|---|
+| `latest` | Newest build |
+| `YYYYMMDD` | Build date |
+| `1.1.0` | Kit version (moves with rebuilds) |
+| `fp-<hash>` | Content fingerprint: Hermes release + base image + this repo's files |
+
+A scheduled GitHub Action rebuilds twice a day (05:23 and 17:23 UTC) when Hermes, the `sbx/shell` base, or this repo changed. It installs the newest Hermes on amd64 and arm64 and checks signal-cli and the CLI flags the kit depends on, and **doesn't publish if the newest Hermes breaks the kit**.
+
+## What it can reach
+
+Hermes install and update hosts (GitHub, PyPI, npm, Nous, and the package mirrors its installer uses), your model providers (Anthropic, OpenAI, OpenRouter, Nous, models.dev), and `*.signal.org`. Provider keys are never inside the sandbox; the proxy adds them to requests on the way out.
+
+## Security notes
+
+- The agent has a terminal. **Always set an allowlist** (`hermes-signal allow`) or use DM pairing.
+- Signal account data lives in `~/.hermes/signal-cli` (mode 0700); message contents are never written to the logs.
+- Everything here is declared in the kit descriptor, so a change to what it can reach or use shows up in a diff.
+
+## Links
+
+- Source, issues and docs: **[github.com/mcavage/hermes-signal](https://github.com/mcavage/hermes-signal)**
+- Base image: [`mcavage/hermes-signal-base`](https://hub.docker.com/r/mcavage/hermes-signal-base)
+- [Hermes Agent docs](https://hermes-agent.nousresearch.com/docs/) · [Docker Sandboxes kits](https://docs.docker.com/ai/sandboxes/customize/) · [signal-cli](https://github.com/AsamK/signal-cli)
+
+*An independent project. Not affiliated with or endorsed by Nous Research, Signal Messenger or Docker. Hermes Agent banner © Nous Research (MIT).*
