@@ -102,6 +102,49 @@ Direct egress can *work* for unauthenticated traffic: Signal, GitHub downloads, 
 - **arm64:** upstream bundles only the x86_64 Linux libsignal. The Dockerfile adds the matching aarch64 build from `exquo/signal-libs-build` (checksum-pinned). **That path builds in theory but I haven't run it on arm64.**
 - **Message contents never reach the logs.** The daemon runs with `--no-receive-stdout`, and the account store lives in `~/.hermes/signal-cli` with mode 0700.
 
+## Isolation: Hermes and signal-cli in separate containers
+
+`--kit-arg hermes-signal.isolation=containers` runs the agent and Signal in two hardened containers inside the sandbox instead of side by side in one filesystem. It's the setup to use when the agent can be prompt-injected (any agent with a terminal and a messaging channel can) and the Signal identity keys must not be within its reach.
+
+```
+┌ sandbox (microVM, Docker engine) ───────────────────────────────────────────────────┐
+│  admin plane: the kit's hooks, `sbx exec` shell, `hermes` launcher. Owns docker.sock │
+│                                                                                      │
+│   ┌ hs-hermes ─────────────────┐  http://signal:8080   ┌ hs-signal ──────────────┐  │
+│   │ Hermes gateway, TUI, cron, │ ────────────────────▶ │ signal-cli daemon       │  │
+│   │ auto-update. uid 1000.     │                       │ uid 1001. Owns the      │  │
+│   │ ~/.hermes + workspace only │                       │ identity keys (own      │  │
+│   └────────────────────────────┘                       │ volume, mode 0700)      │  │
+│        read-only rootfs · no capabilities · no-new-privileges · pids limits         │
+│        egress: ONLY the sandbox proxy (host firewall rules), so the sandbox         │
+│        network policy and credential injection apply to both                        │
+└──────────────────────────────────────────────────────────────────────────────────────┘
+```
+
+**What it protects.** The keys can't be read, copied or kept by the agent: its container has no docker socket, no root, no capabilities, can't mount the signal volume, and can't reach anything but the proxy and `signal:8080`. Direct internet from either container is dropped by firewall rules on the sandbox (verified: `hermes-containers check`).
+
+**What it doesn't.** A compromised agent can still use the signal-cli API (send, and receive new messages) while the sandbox runs, because the API has no authentication. The allowlist (`SIGNAL_ALLOWED_USERS`) lives in Hermes's own config, so the agent can edit it. And the container boundary is only as strong as the kernel and runc. Use a dedicated number regardless.
+
+**The rule that makes it hold.** The admin plane (hooks, the launcher, `hermes-signal`, `hermes-containers`) has the docker socket, so it must never execute anything the agent can write: `~/.hermes`, the workspace. Everything that has to run Hermes code (skills sync, the credential reconcile, docker/inference's adapter) runs through `docker exec` in the hermes container, and the admin plane never even `source`s the credential env file. If you build on this pattern, keep that rule.
+
+**Operating it** (from the sandbox admin shell, `sbx exec -it <name> bash`):
+
+```bash
+hermes-signal link +15551234567   # QR; signal-cli runs in its container
+hermes-signal doctor              # includes `hermes-containers check`: the lockdown, proven from inside
+hermes-containers status | logs signal|hermes | shell signal|hermes | restart
+hermes-signal upgrade             # pull the newest published image and recreate (state lives in volumes)
+```
+
+`hermes` in the sandbox shell attaches your terminal to the hermes container (`docker exec -it`), so `sbx run` works as before, including `hermes acp`.
+
+**Costs and limits.**
+- The image is pulled into the sandbox's own Docker engine (the first start takes a minute or two) and is about 6 GB there, the engine's store is about 10 GB, so there's room for one image at a time (`upgrade` removes the old one first).
+- The agent has no `sudo`/`apt` in its container; add tools in the image or the volume.
+- Chromium runs with `--no-sandbox` (set via `AGENT_BROWSER_ARGS`): the container is its sandbox, and Docker's default seccomp profile denies the user namespaces Chromium's own sandbox needs.
+- The containers are pulled by digest from Docker Hub (`registry-1.docker.io`, `auth.docker.io`, `production.cloudflare.docker.com`, `*.r2.cloudflarestorage.com` are in the kit's network policy), and anonymous pulls are rate-limited.
+- Relies on the sandbox's Docker engine, which comes from the base image's `start-docker` label. The kit spec calls that transitional; the long-term way is `dockerd@1`, which cloud lists as unverified.
+
 ## Automatic updates
 
 Two layers, because Hermes lives on the volume and everything else lives in the image:
@@ -121,7 +164,7 @@ See [AUDIT.md](AUDIT.md) for how this kit lines up with the current Docker Sandb
 
 ### What the sandbox holds
 
-Model API keys stay on the host (the proxy injects them). **The Signal linked-device credentials do not**: identity keys and session state live in `~/.hermes/signal-cli` inside the sandbox, mode 0700 but readable by the agent, which has a terminal. A prompt-injected agent could read that store, stream the daemon, or send messages as the linked account. Egress is limited by the network policy, but Signal, GitHub, PyPI and npm are allowed. So: use a dedicated number, keep `hermes-signal allow` tight, and know that Settings → Linked devices on the phone revokes the sandbox immediately.
+Model API keys stay on the host (the proxy injects them). **The Signal linked-device credentials do not**: identity keys and session state live in `~/.hermes/signal-cli` inside the sandbox, mode 0700 but readable by the agent, which has a terminal. A prompt-injected agent could read that store, stream the daemon, or send messages as the linked account. Egress is limited by the network policy, but Signal, GitHub, PyPI and npm are allowed. So: use a dedicated number, keep `hermes-signal allow` tight, and know that Settings → Linked devices on the phone revokes the sandbox immediately. To take the keys out of the agent's reach entirely, use [container isolation](#isolation-hermes-and-signal-cli-in-separate-containers).
 
 ## Build, publish, run
 
