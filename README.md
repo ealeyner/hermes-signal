@@ -151,7 +151,14 @@ sbx --cloud run <you>/hermes-signal:1.0.0 \
 sbx run --type included --ttl none --name hermes-24x7 --cloud mcavage/hermes-signal
 ```
 
-`--type included` is the cloud sandbox that comes with an sbx+ plan, and `--ttl none` removes the deadline (the account has to allow it). Then `sbx --cloud exec -it hermes-24x7 bash` to link Signal. The warning `kit storage at /home/agent/.hermes is not provisioned for cloud sandboxes` is expected: cloud sandboxes have no separate volume, so `~/.hermes` lives on the sandbox's own disk. It survives stop/resume but not deleting the sandbox.
+`--type included` is the cloud sandbox that comes with an sbx+ plan, and `--ttl none` removes the deadline (the account has to allow it). Then `sbx --cloud exec -it hermes-24x7 bash` to link Signal. The warning `kit storage at /home/agent/.hermes is not provisioned for cloud sandboxes` is expected. Cloud sandboxes do have [persistent volumes](https://docs.docker.com/sandboxes-cli/cloud/usage/#use-persistent-volumes), but they're a separate, experimental feature that the kit's `volume@1` request isn't mapped to: you create one yourself, the default size is about 100 MiB, there's one per sandbox, and data is snapshotted when the sandbox exits, not continuously. So `~/.hermes` (several GB with Hermes in it) lives on the sandbox's own disk: it survives stop/resume but not deleting the sandbox. To keep the Signal link across a delete, mount a volume over just the account store (untested):
+
+```bash
+sbx --cloud volume create hermes-signal-account
+sbx run --type included --ttl none --name hermes-24x7 --cloud \
+  --volume hermes-signal-account:/home/agent/.hermes/signal-cli mcavage/hermes-signal
+sbx --cloud exec hermes-24x7 sudo chown -R agent:agent /home/agent/.hermes/signal-cli   # new volumes are root-owned
+```
 
 ### Docker AI Models
 

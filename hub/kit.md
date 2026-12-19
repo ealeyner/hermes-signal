@@ -33,7 +33,7 @@ Web console: **New → add a public kit →** `mcavage/hermes-signal:latest`. Pi
 sbx run --type included --ttl none --name hermes-24x7 --cloud mcavage/hermes-signal
 ```
 
-`--type included` uses the cloud sandbox that comes with your sbx+ plan and `--ttl none` removes the deadline (your account has to allow that). Then `sbx --cloud exec -it hermes-24x7 bash` and link Signal as below. In cloud sandboxes `~/.hermes` lives on the sandbox's own disk, not a separate volume: it survives stop and resume, but deleting the sandbox deletes the Signal link and your Hermes state. `sbx` prints a warning about this; it is expected.
+`--type included` uses the cloud sandbox that comes with your sbx+ plan and `--ttl none` removes the deadline (your account has to allow that). Then `sbx --cloud exec -it hermes-24x7 bash` and link Signal as below. `sbx` warns that `~/.hermes` isn't provisioned as a volume in cloud sandboxes; that's expected. Cloud has its own small, experimental [persistent volumes](https://docs.docker.com/sandboxes-cli/cloud/usage/#use-persistent-volumes) (about 100 MiB, snapshotted on exit), which the kit doesn't use automatically. So `~/.hermes` lives on the sandbox's own disk: it survives stop and resume, but deleting the sandbox deletes your Hermes state and Signal link. To keep just the Signal link, attach a volume over the account store (untested): `sbx --cloud volume create hermes-signal-account`, then add `--volume hermes-signal-account:/home/agent/.hermes/signal-cli` to the run command and `chown` it to `agent` once.
 
 ### Docker AI Models instead of your own key
 
