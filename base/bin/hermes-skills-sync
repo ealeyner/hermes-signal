@@ -1,0 +1,45 @@
+#!/bin/bash
+# Clone/refresh an external skills repo (e.g. https://github.com/mcavage/skills)
+# into the volume and register its skills/ dir in Hermes's skills.external_dirs.
+#
+# Hermes reads external dirs live but does NOT write-protect them: the agent
+# can patch a skill in place. So this only fast-forwards a *clean* checkout and
+# leaves local edits for you to review (`git -C <dir> diff`) and upstream.
+#
+#   hermes-skills-sync [repo-url] [ref]     defaults: $HERMES_KIT_SKILLS_REPO, $HERMES_KIT_SKILLS_REF
+set -uo pipefail
+. /opt/hermes-signal/bin/hermes-signal-lib
+export HOME="${HOME:-/home/agent}"
+
+repo="${1:-${HERMES_KIT_SKILLS_REPO:-}}"
+ref="${2:-${HERMES_KIT_SKILLS_REF:-}}"
+[ -n "$repo" ] || exit 0
+hermes_installed || { echo "skills-sync: Hermes not installed yet" >&2; exit 0; }
+
+name="$(basename "${repo%.git}")"
+owner="$(basename "$(dirname "${repo%.git}")")"
+dir="$HERMES_HOME/external-skills/${owner}-${name}"
+
+if [ ! -d "$dir/.git" ]; then
+  mkdir -p "$(dirname "$dir")"
+  git clone -q ${ref:+--branch "$ref"} "$repo" "$dir" || { echo "skills-sync: clone failed: $repo" >&2; exit 0; }
+  echo "skills-sync: cloned $repo"
+elif [ -z "$(git -C "$dir" status --porcelain)" ]; then
+  git -C "$dir" pull -q --ff-only && echo "skills-sync: $repo up to date ($(git -C "$dir" rev-parse --short HEAD))"
+else
+  echo "skills-sync: $dir has local edits (likely agent-patched skills); not pulling. Review with: git -C $dir diff"
+fi
+
+# Repos following the agentskills.io layout keep skills under skills/.
+sdir="$dir"; [ -d "$dir/skills" ] && sdir="$dir/skills"
+
+current="$("$HERMES_REAL_BIN" config get skills.external_dirs 2>/dev/null)"
+if ! grep -qF "$sdir" <<<"$current"; then
+  # Merge with any dirs already configured.
+  dirs="$(python3 -I -c '
+import json, sys, re
+cur = [l.strip()[2:].strip() for l in sys.argv[1].splitlines() if l.strip().startswith("- ")]
+new = sys.argv[2]
+print(json.dumps(cur + ([new] if new not in cur else [])))' "$current" "$sdir")"
+  "$HERMES_REAL_BIN" config set skills.external_dirs "$dirs" >/dev/null && echo "skills-sync: registered $sdir"
+fi

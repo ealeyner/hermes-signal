@@ -1,0 +1,117 @@
+# syntax=docker/dockerfile:1
+#
+# hermes-signal base image
+# ------------------------
+# The heavy, slow-moving layer: DHI Debian 13 sandbox template + Java 25 +
+# signal-cli + supervisord + this kit's scripts. It deliberately does NOT
+# contain Hermes itself: Hermes is installed at sandbox creation into the
+# persistent ~/.hermes volume, owned by the agent user, so `hermes update`
+# works the way upstream intends (git checkout + PM environments).
+#
+# Why a separate base image: the web console limits a kit's own layers to
+# 64 MiB compressed. Java + signal-cli alone are ~300 MB. Large dependencies go
+# in the (public) base image; the kit on top is just the descriptor.
+#
+# Base choice: docker.io/sbx/shell is Docker's public, DHI-built
+# (Debian 13 / "Docker Hardened Images") shell sandbox. If you have DHI
+# registry access you can swap to dhi.io/sbx-templates:shell — but the web
+# console requires a *public* base image, which dhi.io images are not.
+# Pin the digest you tested (`docker buildx imagetools inspect sbx/shell:latest`).
+ARG BASE_IMAGE=docker.io/sbx/shell:latest
+FROM ${BASE_IMAGE}
+
+ARG TARGETARCH
+ARG SIGNAL_CLI_VERSION=0.14.11
+ARG SIGNAL_CLI_SHA256=8653c5eb2b6ca7ba7561a198142b5534b7aa082460e4080afa2968948d969c77
+# libsignal JNI for linux/arm64. Upstream signal-cli bundles only x86_64 Linux
+# natives; exquo/signal-libs-build publishes matching aarch64 builds. Must match
+# the libsignal-client jar version inside the signal-cli release.
+ARG LIBSIGNAL_VERSION=0.108.8
+ARG LIBSIGNAL_ARM64_SHA256=946104a274615f457a7d8e4455229b968213b513ead237204117dc31169ad312
+
+USER root
+
+# Java 25 is required by signal-cli >= 0.14.0 (Hermes's docs still say 17+;
+# that's stale). libatomic1 is needed by the Node runtime Hermes's package
+# manager downloads. qrencode renders the device-link QR in the terminal.
+RUN apt-get update \
+ && apt-get install -y --no-install-recommends -o DPkg::Lock::Timeout=120 \
+      openjdk-25-jre-headless supervisor qrencode libatomic1 ca-certificates \
+ && rm -rf /var/lib/apt/lists/*
+
+# signal-cli (JVM build), checksum-pinned. Trim natives for other platforms
+# (~280 MB of macOS/Windows/other-arch libraries) and, on arm64, add the
+# aarch64 JNI library under the resource name libsignal's loader looks for.
+RUN set -eux; \
+    cd /tmp; \
+    curl -fsSL -o signal-cli.tgz \
+      "https://github.com/AsamK/signal-cli/releases/download/v${SIGNAL_CLI_VERSION}/signal-cli-${SIGNAL_CLI_VERSION}.tar.gz"; \
+    echo "${SIGNAL_CLI_SHA256}  signal-cli.tgz" | sha256sum -c -; \
+    tar xzf signal-cli.tgz; \
+    mv "signal-cli-${SIGNAL_CLI_VERSION}" /opt/signal-cli; \
+    rm signal-cli.tgz; \
+    jar="$(ls /opt/signal-cli/lib/libsignal-client-*.jar)"; \
+    case "$jar" in *"-${LIBSIGNAL_VERSION}.jar") ;; *) echo "libsignal version mismatch: $jar vs ${LIBSIGNAL_VERSION}" >&2; exit 1;; esac; \
+    if [ "$TARGETARCH" = "arm64" ]; then \
+      curl -fsSL -o libsignal-arm64.tgz \
+        "https://github.com/exquo/signal-libs-build/releases/download/libsignal_v${LIBSIGNAL_VERSION}/libsignal_jni.so-v${LIBSIGNAL_VERSION}-aarch64-unknown-linux-gnu.tar.gz"; \
+      echo "${LIBSIGNAL_ARM64_SHA256}  libsignal-arm64.tgz" | sha256sum -c -; \
+      tar xzf libsignal-arm64.tgz; \
+      mv libsignal_jni.so libsignal_jni_aarch64.so; \
+      keep=libsignal_jni_aarch64.so; \
+    else \
+      keep=libsignal_jni_amd64.so; \
+    fi; \
+    python3 -I - "$jar" "$keep" <<'PY'
+import os, shutil, sys, zipfile
+jar, keep = sys.argv[1], sys.argv[2]
+tmp = jar + ".tmp"
+with zipfile.ZipFile(jar) as src, zipfile.ZipFile(tmp, "w", zipfile.ZIP_DEFLATED) as dst:
+    for item in src.infolist():
+        name = item.filename
+        if name.endswith((".so", ".dylib", ".dll")) and name != keep:
+            continue
+        dst.writestr(item, src.read(name))
+    if keep not in src.namelist():
+        dst.write(keep, keep)   # arm64: add the downloaded library
+os.replace(tmp, jar)
+PY
+RUN /opt/signal-cli/bin/signal-cli --version \
+ # The steps above leave /tmp root-owned 0755 (and hsperfdata/libsignal
+ # scratch in it). libsignal unpacks its JNI library into java.io.tmpdir and
+ # the Hermes installer uses mktemp, so /tmp must be world-writable+sticky.
+ && rm -rf /tmp/* /tmp/.[!.]* \
+ && chmod 1777 /tmp
+
+# Kit scripts and supervisord config.
+COPY --chmod=0755 bin/ /opt/hermes-signal/bin/
+COPY etc/supervisord.conf /etc/hermes-signal/supervisord.conf
+COPY etc/profile.sh /etc/hermes-signal/profile.sh
+
+# Every bash (interactive, login, and the non-interactive one sbx launches the
+# agent through via BASH_ENV) picks up the kit environment, including the
+# credential fix-ups written at startup.
+RUN set -eux; \
+    touch /etc/sandbox-persistent.sh; \
+    grep -qF /etc/hermes-signal/profile.sh /etc/sandbox-persistent.sh \
+      || printf '. /etc/hermes-signal/profile.sh\n' >> /etc/sandbox-persistent.sh; \
+    printf '. /etc/hermes-signal/profile.sh\n' > /etc/profile.d/hermes-signal.sh; \
+    mkdir -p /home/agent/.hermes /home/agent/workspace; \
+    chown -R agent:agent /home/agent
+
+# Python from uv (Hermes's runtime) and Java don't read the system store the
+# same way curl does. Point everything at the bundle the sandbox adds its
+# proxy CA to, or `hermes update` fails with CERTIFICATE_VERIFY_FAILED.
+ENV HERMES_HOME=/home/agent/.hermes \
+    PATH=/opt/hermes-signal/bin:/home/agent/.local/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin \
+    SIGNAL_HTTP_URL=http://127.0.0.1:8080 \
+    SSL_CERT_FILE=/etc/ssl/certs/ca-certificates.crt \
+    REQUESTS_CA_BUNDLE=/etc/ssl/certs/ca-certificates.crt \
+    CURL_CA_BUNDLE=/etc/ssl/certs/ca-certificates.crt \
+    NODE_EXTRA_CA_CERTS=/etc/ssl/certs/ca-certificates.crt \
+    BASH_ENV=/etc/sandbox-persistent.sh
+
+USER agent
+WORKDIR /home/agent/workspace
+ENTRYPOINT ["/opt/hermes-signal/bin/hermes"]
+CMD []

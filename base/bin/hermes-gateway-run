@@ -1,0 +1,27 @@
+#!/bin/bash
+# supervisord program: the Hermes messaging gateway, in the foreground,
+# declared as owned by an external supervisor. With --external-supervisor,
+# `hermes update`, /restart and `hermes gateway restart` make the gateway exit
+# 75 and supervisord relaunches it on the new code, instead of Hermes trying
+# (and failing) to use systemctl or spawning a detached copy outside
+# supervision.
+set -uo pipefail
+. /opt/hermes-signal/bin/hermes-signal-lib
+
+if ! hermes_installed; then
+  echo "hermes-gateway: Hermes is not installed in $HERMES_HOME yet (see $HERMES_HOME/logs/kit-bootstrap.log)."
+  sleep 30
+  exit 1
+fi
+
+# Same credential fix-ups as interactive shells (see hermes-cred-resolve).
+# Without this the gateway can see proxy sentinels for providers that aren't
+# actually bound and route every model call to the wrong place.
+[ -f "$HERMES_HOME/credential-auth.env" ] && . "$HERMES_HOME/credential-auth.env"
+
+export SIGNAL_HTTP_URL="${SIGNAL_HTTP_URL:-http://127.0.0.1:8080}"
+# Loopback must never go through the egress proxy.
+export NO_PROXY="${NO_PROXY:+$NO_PROXY,}127.0.0.1,localhost"
+export no_proxy="$NO_PROXY"
+
+exec "$HERMES_REAL_BIN" gateway run --external-supervisor --replace

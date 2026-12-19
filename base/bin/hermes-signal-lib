@@ -1,0 +1,49 @@
+# Shared helpers for hermes-signal scripts (sourced, not executed).
+# shellcheck shell=bash
+
+HERMES_HOME="${HERMES_HOME:-/home/agent/.hermes}"
+SIGNAL_CLI_CONFIG="${SIGNAL_CLI_CONFIG:-$HERMES_HOME/signal-cli}"
+HERMES_ENV_FILE="$HERMES_HOME/.env"
+# Debian supervisor imports pkg_resources and warns on every invocation.
+export PYTHONWARNINGS="${PYTHONWARNINGS:+$PYTHONWARNINGS,}ignore::UserWarning"
+SUPERVISOR_CONF=/etc/hermes-signal/supervisord.conf
+# Stable path inside the volume, written by Hermes's installer and kept by
+# `hermes update`. ~/.local/bin/hermes is a two-line wrapper around it.
+HERMES_REAL_BIN="$HERMES_HOME/hermes-agent/.hermes/bin/hermes"
+
+# Value of KEY from the process env, falling back to $HERMES_HOME/.env.
+env_get() {
+  local key="$1" val="${!1:-}"
+  if [ -z "$val" ] && [ -f "$HERMES_ENV_FILE" ]; then
+    val="$(sed -n "s/^[[:space:]]*\(export[[:space:]]\+\)\?${key}=//p" "$HERMES_ENV_FILE" | tail -n1)"
+    val="${val%\"}"; val="${val#\"}"; val="${val%\'}"; val="${val#\'}"
+  fi
+  printf '%s' "$val"
+}
+
+# Insert or replace KEY=VALUE in $HERMES_HOME/.env (mode 0600).
+env_set() {
+  local key="$1" value="$2" tmp
+  mkdir -p "$HERMES_HOME"
+  touch "$HERMES_ENV_FILE"
+  chmod 600 "$HERMES_ENV_FILE"
+  tmp="$(mktemp "$HERMES_ENV_FILE.XXXX")"
+  grep -vE "^[[:space:]]*(export[[:space:]]+)?${key}=" "$HERMES_ENV_FILE" > "$tmp" || true
+  printf '%s=%s\n' "$key" "$value" >> "$tmp"
+  chmod 600 "$tmp"
+  mv "$tmp" "$HERMES_ENV_FILE"
+}
+
+# True when signal-cli has local data for ACCOUNT.
+signal_linked() {
+  local acct="$1" f="$SIGNAL_CLI_CONFIG/data/accounts.json"
+  [ -f "$f" ] && grep -qF "\"$acct\"" "$f"
+}
+
+hermes_installed() { [ -x "$HERMES_REAL_BIN" ]; }
+
+supervisor_running() {
+  supervisorctl -c "$SUPERVISOR_CONF" pid >/dev/null 2>&1
+}
+
+sctl() { supervisorctl -c "$SUPERVISOR_CONF" "$@"; }

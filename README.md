@@ -1,0 +1,215 @@
+# hermes-signal — Hermes Agent + Signal on Docker Hardened Images
+
+A Docker Sandboxes **v3 workload kit** that runs Nous Research's Hermes Agent with:
+- a supervised messaging gateway;
+- Signal connectivity that works;
+- a Hermes install that updates itself with `hermes update`.
+
+```
+hermes-signal/
+├── base/                        # normal Dockerfile → public base image (heavy, rebuilt rarely)
+│   ├── Dockerfile               # FROM sbx/shell (DHI Debian 13) + Java 25 + signal-cli + supervisord
+│   ├── bin/                     # kit scripts → /opt/hermes-signal/bin (first on PATH)
+│   │   ├── hermes               # entrypoint/shim: credential fix-ups, gateway cmds → supervisord
+│   │   ├── hermes-bootstrap     # installs Hermes into the ~/.hermes volume (install hook)
+│   │   ├── hermes-services      # start|stop|status supervisord (startup hook)
+│   │   ├── hermes-cred-resolve  # reconciles proxy credential placeholders with Hermes
+│   │   ├── hermes-gateway-run   # supervisord program: `hermes gateway run --external-supervisor`
+│   │   ├── hermes-autoupdate    # supervisord program: `hermes update --yes` once a day
+│   │   ├── signal-daemon        # supervisord program: signal-cli HTTP daemon on 127.0.0.1:8080
+│   │   ├── signal-cli-run       # signal-cli with volume config dir + JVM proxy settings
+│   │   ├── hermes-signal        # link / allow / status / doctor / logs / restart / update-cli
+│   │   ├── hermes-skills-sync   # mounts an external skills repo (e.g. mcavage/skills)
+│   │   └── hermes-signal-lib    # shared helpers
+│   └── etc/{supervisord.conf, profile.sh}
+└── kit/                         # the kit itself (tiny; validated by the sandbox-kit:3 frontend)
+    ├── hermes-signal.yaml       # descriptor: volume, network, credentials, hooks, args
+    └── hermes-signal.dockerfile # FROM the base image
+```
+
+## Why it's built this way
+
+### 1. Why Docker's built-in `hermes-agent` kit has trouble
+I pulled `sbx/hermes-agent:latest` (Hermes 1.0.6) and read its descriptor:
+
+| Symptom | Cause in the built-in kit | What this kit does |
+|---|---|---|
+| `hermes update` doesn't work or acts strangely | Hermes is baked into root-owned `/opt/hermes-agent` with `.git` deleted, and its install stamp says `updateMechanism: external`. It can only be updated by rebuilding the image. | The upstream installer puts Hermes in `~/.hermes/hermes-agent`, owned by `agent` and on a **persistent volume**. `hermes update` works as upstream intends. |
+| Gateway dies, or there's "no service manager" | No systemd. Hermes's `gateway install` refuses inside containers, and nothing keeps `gateway run` alive. | **supervisord** runs the gateway as `hermes gateway run --external-supervisor`. |
+| Signal doesn't work | No signal-cli, no Java, and no `*.signal.org` in the network policy. | signal-cli 0.14.11 with Java 25, a supervised daemon, and Signal hosts allowed. |
+| Wrong provider or 401s, mostly from the gateway | Proxy credential placeholders exist even for unbound providers, so Hermes's auto-detection picks OpenRouter. The built-in fix only runs in the TUI entrypoint. | `hermes-cred-resolve` runs at every start. Its output is sourced by every shell **and** by the gateway launcher. |
+| `CERTIFICATE_VERIFY_FAILED` during updates | uv's standalone Python doesn't read the system CA store the way curl does. | `SSL_CERT_FILE`/`REQUESTS_CA_BUNDLE` point at `/etc/ssl/certs/ca-certificates.crt`, where the sandbox adds its proxy CA. |
+| State lost when the sandbox is recreated | `~/.hermes` is not a volume. | `volume@1` at `~/.hermes` holds config, sessions, memories, skills, the Signal account, and Hermes itself. |
+
+### 2. Split by how often things change
+
+```
+ ┌───────────────────────────── base image (public, DHI) ───────────────┐
+ │ sbx/shell: Debian 13 hardened, agent user, sudo, git, uv, python     │
+ │ + openjdk-25-jre-headless + signal-cli + supervisor + qrencode       │  changes: rarely
+ │ + /opt/hermes-signal/bin/*                                           │  (signal-cli bumps)
+ ├───────────────────────────── kit layer (<64 MiB) ────────────────────┤
+ │ descriptor: volume, network policy, credentials, hooks, args         │  changes: config
+ ├───────────────────────────── ~/.hermes volume ───────────────────────┤
+ │ hermes-agent/ (git) · installs/ (PM envs) · tools/ (node, chromium)  │  changes: constantly,
+ │ config.yaml · .env · sessions · memories · skills/ · signal-cli/     │  owned by Hermes
+ └──────────────────────────────────────────────────────────────────────┘
+```
+
+- **The base image is separate because the web console caps a kit's own layers at 64 MiB** compressed. Java and signal-cli alone are about 300 MB. Docker's advice is to put large dependencies in a public base image. The kit only adds the descriptor.
+- **Hermes isn't in the image.** A Hermes install is about 3 GB with Chromium, and more importantly Hermes expects to own its install. Its package manager builds versioned "generations" of Python environments, `hermes update` checks out release tags, and it rolls back on failure. If you fight that by baking it in, you get exactly the update problems you hit.
+- **The base comes from `docker.io/sbx/shell`, not `dhi.io/sbx-templates:shell`.** Both are DHI-built, but the console requires a *public* base image. `dhi.io` images need a login, and I couldn't authenticate to it from this sandbox (more on that below). If you only ever run locally, you can switch `BASE_IMAGE`.
+
+### 3. Process model without systemd
+
+```
+sbx container start
+  └─ startup hook: hermes-services start
+       ├─ hermes-cred-resolve      → ~/.hermes/credential-auth.env (+ model pin)
+       └─ supervisord
+            ├─ signal-cli   : signal-cli -a $SIGNAL_ACCOUNT daemon --http 127.0.0.1:8080
+            │                 (exit 0 = "not linked yet", stays parked)
+            └─ hermes-gateway: hermes gateway run --external-supervisor --replace
+                              exit 75 → restart (update, /restart)   exit 78 → park (no platform)
+sbx session (TUI) ── /opt/hermes-signal/bin/hermes → ~/.hermes/hermes-agent/.hermes/bin/hermes
+```
+
+- **Why `--external-supervisor`:** it tells Hermes that something else owns the process. After `hermes update`, an in-chat `/restart` or `hermes gateway restart`, the gateway drains and exits **75**, and supervisord relaunches it on the new code. Without the flag, Hermes tries systemctl, which doesn't exist here. Or it spawns a detached gateway that nothing supervises, which is the "weird state" you were seeing.
+- **Exit 78** is Hermes's "fatal config" code, for example when no messaging platform is configured yet. supervisord treats it as expected and leaves the gateway stopped instead of crash-looping. `hermes-signal link` starts it again.
+- **The `hermes gateway start|stop|restart|status` shim** routes these commands to supervisord. `install` explains why it isn't needed. Hand-starting a second gateway with `nohup` or tmux would fight the supervised one for the platform lock, so don't.
+- **Local vs cloud lifetime:** `long-running@1` (optional) keeps a local sandbox alive after you detach. Cloud sandboxes keep running after you disconnect anyway. Cloud sandboxes can also be paused for maintenance; processes resume and open connections close. signal-cli reconnects on its own, and the Hermes adapter retries from 2 to 60 seconds.
+
+### 4. The egress proxy is required (for credentials)
+Measured from inside a sandbox:
+
+| Path | `api.anthropic.com` certificate | Request with placeholder key |
+|---|---|---|
+| Through `HTTPS_PROXY` | Docker Sandboxes Credentials Proxy CA (intercepted) | **200**: the real key is injected |
+| Direct | Real public certificate | **401**: nothing is injected |
+
+Direct egress can *work* for unauthenticated traffic: Signal, GitHub downloads, PyPI. That's why a missing proxy setting is easy to overlook. **But only proxied requests get your host-stored keys.** So:
+- **Hermes (Python)** honours `HTTPS_PROXY` from the environment.
+- **signal-cli (Java)** ignores env proxies. `signal-cli-run` converts `HTTPS_PROXY` into JVM flags. Signal isn't intercepted either way.
+- **The local signal daemon** at `127.0.0.1` is excluded via `NO_PROXY`.
+- **The startup hook lists the proxy vars explicitly**, because supervisord and the gateway inherit its environment. `hermes-signal doctor` checks that the running gateway process actually has `HTTPS_PROXY`. Without it, the TUI works but the gateway 401s on every model call.
+
+### 5. Signal specifics (verified in a sandbox)
+- **The proxy doesn't intercept Signal.** I checked: the certificate on `chat.signal.org` through the egress proxy is Signal's own private CA (`O=Signal Messenger, LLC`), which signal-cli pins. So no CA changes are needed. Only the network policy has to allow the hosts (`*.signal.org:443`).
+- **`signal-cli link` works through the proxy.** With the JVM proxy settings in place, it opened the provisioning websocket and printed a `sgnl://linkdevice?...` URI. `signal-cli-run` derives `-Dhttps.proxyHost/Port` from `HTTPS_PROXY` when `JAVA_TOOL_OPTIONS` doesn't carry them.
+- **signal-cli ≥ 0.14 needs Java 25.** Hermes's docs still say 17+, which is out of date. Releases older than about 2 months can stop working against Signal's servers. `hermes-signal update-cli <ver> <sha256>` puts a newer signal-cli on the volume without a rebuild (amd64). Otherwise bump `SIGNAL_CLI_*` in `base/Dockerfile`.
+- **arm64:** upstream bundles only the x86_64 Linux libsignal. The Dockerfile adds the matching aarch64 build from `exquo/signal-libs-build` (checksum-pinned). **That path builds in theory but I haven't run it on arm64.**
+- **Message contents never reach the logs.** The daemon runs with `--no-receive-stdout`, and the account store lives in `~/.hermes/signal-cli` with mode 0700.
+
+## Automatic updates
+
+Two layers, because Hermes lives on the volume and everything else lives in the image:
+
+| What | How | Cadence |
+|---|---|---|
+| **Hermes in a running sandbox** | supervisord runs `hermes-autoupdate`, which calls `hermes update --yes`. The gateway hands back with exit 75 and comes up on the new code. Opt out with `--kit-arg hermes-signal.autoUpdate=false`. | daily (first attempt a day after creation; retries every 6 h after a failure) |
+| **Published images on Docker Hub** | `.github/workflows/publish.yml` finds the latest Hermes release, rebuilds the base on the current `sbx/shell` digest, smoke-tests amd64 and arm64 (`scripts/smoke.sh`), then pushes the base and the kit. It skips when nothing changed. | daily at 05:23 UTC, on pushes to `main`, and on demand |
+
+The smoke test installs the newest Hermes the same way the kit does and checks that `gateway run --external-supervisor`, `update --yes` and `chat --oneshot` still exist. **A Hermes release that breaks the kit stops the publish** instead of reaching Hub. Published tags are `latest`, a `YYYYMMDD` date, the kit version, and `fp-<hash>` (the change-detection key). Hermes isn't baked into either image; new sandboxes install the current stable release at creation.
+
+To turn the publisher on, add `DOCKERHUB_USERNAME` and `DOCKERHUB_TOKEN` (read/write) as Actions secrets, and `DOCKERHUB_NAMESPACE` as a variable if the namespace isn't the username. Without them the workflow says so and does nothing. After the first push, make both Hub repos public (the web console needs that). GitHub pauses scheduled workflows after 60 days without repo activity.
+
+See [AUDIT.md](AUDIT.md) for how this kit lines up with the current Docker Sandboxes spec.
+
+## Build, publish, run
+
+The workflow above does this for you. By hand:
+
+```bash
+# 1. Base image (multi-arch, public)
+docker login
+docker buildx build base/ --platform linux/amd64,linux/arm64 \
+  -t docker.io/<you>/hermes-signal-base:1.0.0 --push
+
+# 2. Kit (tiny; validated by the docker/sandbox-kit:3 frontend)
+docker buildx build kit/ -f kit/hermes-signal.yaml \
+  --build-arg base=docker.io/<you>/hermes-signal-base:1.0.0 \
+  --platform linux/amd64,linux/arm64 \
+  -t docker.io/<you>/hermes-signal:1.0.0 --push
+#   Set args.base.default in kit/hermes-signal.yaml to your base ref too, so
+#   `sbx run ./kit` (local build from source) works without extra flags.
+
+# 3. Run: bind whichever provider you use, then launch
+sbx --cloud secret set anthropic
+sbx --cloud run <you>/hermes-signal:1.0.0 \
+  --kit-arg hermes-signal.skillsRepo=https://github.com/mcavage/skills
+#   local: sbx run ./kit  (builds from source) or the published ref
+#   web console: New → add a public kit → <you>/hermes-signal:1.0.0
+```
+
+**Choose at least Small (2 vCPU / 4 GB).** At 2 GB, Hermes's optional web-UI build gets OOM-killed. That's non-fatal, and the kit reports it. The first create runs the Hermes installer, which takes a few minutes.
+
+### First-time Signal setup (inside the sandbox)
+```bash
+hermes model                          # if you want something other than the auto-picked provider
+hermes-signal link +15551234567       # scan the QR: phone → Settings → Linked devices
+hermes-signal allow +15551234567,+15557654321   # who may talk to the bot
+hermes-signal doctor                  # end-to-end checks
+```
+You have two options for the bot's number:
+- **Link your own account as a secondary device.** You then talk to the bot via *Note to Self*.
+- **Use a dedicated number.** This is better if other people will message it.
+
+If no allowlist is set, unknown senders get a pairing code (`hermes pairing approve signal CODE`).
+
+### Day 2
+| Task | Command |
+|---|---|
+| Update Hermes | automatic daily · or `hermes update` (gateway restarts itself) · `hermes update --check` |
+| Follow main | `hermes update --set-channel main` |
+| Service status / logs | `hermes-signal status` · `hermes-signal logs gateway\|signal\|bootstrap` |
+| Restart | `hermes gateway restart` · `hermes-signal restart signal` |
+| Refresh signal-cli | `hermes-signal update-cli 0.14.12 <sha256>` (or bump the base image) |
+| Change kit behaviour | edit the descriptor → rebuild kit → **new** sandbox (restarts don't re-read kits). On local sandboxes the `~/.hermes` volume is re-attached under the same sandbox name. |
+
+## Skills: should you use mcavage/skills with Hermes?
+
+**Yes. They're compatible as-is, and the kit wires them up** with `--kit-arg hermes-signal.skillsRepo=https://github.com/mcavage/skills`. I tested it: all 27 skills load as `external`/`local` in `hermes skills list`.
+
+How Hermes works with skills now:
+- **Format:** the agentskills.io `SKILL.md` standard, which your repo already follows. Frontmatter is `name` and `description`, and the name must match the folder.
+- **Sources:** Hermes reads `~/.hermes/skills/`, any `skills.external_dirs`, project dirs (`.hermes/skills`, `.agents/skills`, which need `hermes skills trust`), and hub installs (`hermes skills install owner/repo/path`, `hermes skills tap add`).
+- **Self-improving:** Hermes writes and patches its own skills (`skill_manage`). A "curator" consolidates agent-created skills about once a week.
+
+Recommended pattern, which is what the kit does:
+1. **Mount your repo with `skills.external_dirs`; don't hub-install copies.** Your repo stays the source of truth. `hermes-skills-sync` clones it to `~/.hermes/external-skills/mcavage-skills` and fast-forwards it on each start, **but only if the checkout is clean.**
+2. **Keep Hermes's learned skills separate.** They live in `~/.hermes/skills/`, and the curator only manages those, never your external ones.
+3. **Watch for in-place edits.** External dirs are not write-protected, so the agent *can* patch your skills. The sync then stops pulling and tells you. Review with `git -C ~/.hermes/external-skills/mcavage-skills diff`, then upstream what's good, which pairs naturally with your `skill-improve` skill. If you'd rather approve every write, set `hermes config set skills.write_approval true`.
+
+Caveats specific to your repo:
+- **`plan` and `debug` collide with Hermes built-in slash commands.** Invoke them as `/skill plan` and `/skill debug`, or rename them.
+- **`analyze`, `architecture-audit`, `debug`, `gtm-launch` and `deliver` call `marsh fanout | marsh collect`.** marsh isn't in the repo or this kit. Either install marsh in the base image, or add a Hermes note telling the agent to use its `delegate_task` tool for fan-out.
+- **`weekly-wrap` expects calendar/chat/CRM connectors.** In a sandbox those come from the MCP gateway; Docker's kit registers it in `config.yaml`, and this kit doesn't yet.
+- **`qa`/`design-review` need browser tools.** Keep `browser=true`.
+- **`ship` and `skill-improve` need GitHub credentials.** Add a `github` credential to the descriptor if you want them to push.
+
+## Verified vs. not verified
+**Verified in this sandbox.** I ran the base image as a simulated sandbox: a fresh volume at `~/.hermes`, the proxy CA, and the kit's hooks run in order.
+- The base image builds, and the kit builds and validates with `docker/sandbox-kit:3` (3.0.0-m.14).
+- `hermes-bootstrap` installs Hermes v1.0.7 into the volume. The web UI got OOM-killed at 2 GB, and the bootstrap correctly treats that as a warning.
+- `hermes-skills-sync` cloned mcavage/skills and registered it, and all 27 skills load.
+- `hermes-services start` resolves credentials: it unset the unbound OpenAI and OpenRouter placeholders and pinned Anthropic. It then starts supervisord. Running it a second time is a no-op, and a model chosen with `hermes model` is left alone.
+- **The update/restart path:** Hermes's own `hermes gateway restart` reported "Restarting externally-supervised gateway", exited 75, and supervisord relaunched it on a new PID. `hermes update` uses the same hand-back.
+- signal-cli parks cleanly when no account is set or linked. `allow` and `doctor` work.
+- `signal-cli link`, run through the kit wrapper with JVM proxy settings derived from `HTTPS_PROXY`, reaches Signal and prints the device-link URI.
+- `hermes update --check` reaches GitHub and the release index with the proxy CA.
+
+Bugs this testing caught and fixed:
+- The build left `/tmp` at 0755, which broke libsignal's JNI unpacking and the installer's `mktemp`.
+- `agent-context@2` rejects `contentFile`.
+- The bootstrap would have failed sandbox creation on the optional web-UI build.
+- A 120 s stop timeout could have killed draining cron jobs.
+
+**Not run end to end:**
+- a real `sbx run` of this kit (`sbx` isn't available inside this sandbox);
+- an actual Signal link (it needs your phone);
+- a full `hermes update` across versions (already on the latest release);
+- the arm64 build.
+
+## Things to decide
+- **Pin `BASE_IMAGE`** in `base/Dockerfile` to an `sbx/shell@sha256:...` digest after you test it.
+- **dhi.io login:** a placeholder `docker login dhi.io` from inside the sandbox was rejected, so the PAT doesn't seem to be exposed to this sandbox. The docs say `sbx secret set --registry dhi.io --all-sandboxes` (or `--sandbox`) lets the proxy authenticate registry logins from sandboxes, and existing sandboxes don't pick up new all-sandboxes secrets. You only need this if you switch to `dhi.io/sbx-templates:shell`.

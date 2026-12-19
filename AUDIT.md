@@ -1,0 +1,45 @@
+# Audit against Docker Sandboxes (December 2026)
+
+Checked against: `sbx` v0.57.0 (v0.56.0 installed locally), Kit spec v3.0.0-m.14 and its `docker/sandbox-kit:3` frontend, the Kits docs, the capability-support page, and Hermes v1.0.7.
+
+## Result
+
+The kit conforms to the current v3 spec. `sbx kit validate ./kit` builds and validates it with the m.14 frontend. The audit found two real bugs, both fixed, and a few things only a real sandbox can confirm.
+
+## Fixed
+
+| Finding | Why it matters | Fix |
+|---|---|---|
+| **Startup hook env is deny-by-default.** `lifecycle@1` gives a hook only the env it declares plus `PATH/HOME/HOSTNAME/TERM/PWD`, not the image's `ENV`. The startup hook didn't list `SSL_CERT_FILE` or `REQUESTS_CA_BUNDLE`. | supervisord, and so the gateway, would run without the CA bundle. Python then wouldn't trust the sandbox proxy CA, and proxied model calls and `hermes update` would fail TLS. The install hook already listed them; the startup hook didn't. | `hermes-services start` exports the CA vars before starting supervisord, the hook declares them, and `hermes-signal doctor` checks the gateway process has them. |
+| **The skills-sync startup hook had no proxy env.** | `git pull` at every start went direct, which a cloud sandbox with an enforced network policy may block. | Hook now declares the proxy and CA vars. |
+| `hermes-signal.dockerfile` / `args.base` defaulted to `REPLACE_NAMESPACE`, which isn't a valid image name. | `docker buildx` warned `InvalidDefaultArgInFrom`, and a source build with no `--kit-arg base=` failed. | Real default `docker.io/mcavage/hermes-signal-base:latest`. **Change the namespace if your Hub account isn't `mcavage`.** |
+| `BASE_IMAGE=docker.io/sbx/shell:latest` floats. `sbx/shell` was re-pushed (1.1.0) while this audit ran. | Unreviewed base changes in a published image. | CI resolves the digest, pins it, and rebuilds daily on the new one after the smoke test passes. |
+
+## Checked and fine
+
+| Area | Status |
+|---|---|
+| Descriptor grammar, `# syntax=docker/sandbox-kit:3` (floating `:3` = m.14) | Valid. |
+| `sbx@1` (no config), `/bin/bash`, `/bin/sh`, `agent` user, `BASH_ENV` file | Provided by `sbx/shell`; `BASH_ENV=/etc/sandbox-persistent.sh` is a shipped file. |
+| `credential@1`, `SBX_CRED_<SERVICE>_MODE` | The MODE vars aren't in the spec, but Docker's own `hermes-agent` and `codex-mixin` kits use them the same way. |
+| Install/runtime network phases are exclusive (m.14 clarification) | The install list is a superset of what the install hooks fetch. Runtime list covers providers, Signal and update hosts. |
+| `agent-context@1` and `@2` both declared, both optional | Matches Docker's own examples. The spec says a runtime must accept only one; sbx did (the kit validates). If a runtime accepted both, composition would be refused, so don't make either required. |
+| `agent-sessions@1` | Declaration only in sbx ("accepted, not executed"). `@2` needs `{{.Prompt}}` in `resume`/`continue`; not worth switching until sbx runs these. |
+| `volume@1` (local: kept across `sbx rm`; cloud: plain disk), `long-running@1` (local only, optional), `resources@1` | Match the support table. |
+| Kit size limit (64 MiB, kit only; base is exempt) | Kit layer is a few KB. Console needs kit and base public. |
+| Hermes CLI the kit relies on: `gateway run --external-supervisor` (exit 75 = restart), `update --yes/--check`, `chat --oneshot`, installer flags | Confirmed in the docs, and by `scripts/smoke.sh` against v1.0.7. |
+| signal-cli 0.14.11 and libsignal 0.108.8 pins | Both are the latest bundled pair; the build checks they match. |
+
+## Open: needs a real sandbox
+
+1. **`sbx run ./kit` end to end** (not run). Install-phase network allow-list completeness is only enforced in a real sandbox. Look for ✗ rows during create.
+2. **Startup hooks run alongside the agent locally**, so the TUI can start a moment before supervisord. The `hermes` shim handles the gateway subcommands; nothing else depends on the order.
+3. **Gateway has `HTTPS_PROXY` and `SSL_CERT_FILE`**: `hermes-signal doctor` shows both. A first model call from the gateway is the real proof.
+4. **Cloud:** credentials and network policy are "limited" there, and `agent-skills`, `long-running`, `host-mount` aren't supported (the kit doesn't require them).
+5. **Real Signal link** and a **real cross-version `hermes update`** (the daily job exercises the latter).
+
+## Verified in this audit (arm64 Mac, Docker Desktop)
+
+- Base image builds natively for linux/arm64 (libsignal aarch64 path included).
+- `scripts/smoke.sh`: `signal-cli link` prints a device-link URI (JNI loads, Signal reachable); Hermes v1.0.7 installs with the kit's flags; supervisord runs `hermes-autoupdate`, the gateway, and parks signal-cli.
+- Not run locally: the amd64 build, `sbx run`, and the GitHub Actions workflow itself (`actionlint` is clean).

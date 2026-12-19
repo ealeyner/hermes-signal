@@ -1,0 +1,79 @@
+#!/bin/bash
+# Install Hermes into the persistent $HERMES_HOME volume using the upstream
+# installer, as the agent user. Idempotent: does nothing if Hermes is present.
+#
+# Why install at sandbox creation instead of baking it into the image:
+#  * the install is ~3 GB (code, PM environments, Node, Chromium), far over the
+#    64 MiB kit limit and slow to copy around
+#  * an agent-owned git checkout on a persistent volume is the layout
+#    `hermes update` is built for; an image-owned /opt install (the built-in
+#    kit) is marked updateMechanism=external and can't self-update
+#
+# Env knobs (set from kit args):
+#   HERMES_KIT_CHANNEL   stable (default) | main
+#   HERMES_KIT_BROWSER   true (default) | false   -- skip Chromium (~200 MB)
+set -euo pipefail
+. /opt/hermes-signal/bin/hermes-signal-lib
+
+export HOME="${HOME:-/home/agent}"
+export SSL_CERT_FILE="${SSL_CERT_FILE:-/etc/ssl/certs/ca-certificates.crt}"
+export REQUESTS_CA_BUNDLE="${REQUESTS_CA_BUNDLE:-$SSL_CERT_FILE}"
+
+if [ "$(id -u)" = 0 ]; then
+  echo "hermes-bootstrap must run as the agent user, not root" >&2
+  exit 1
+fi
+
+mkdir -p "$HERMES_HOME/logs"
+log="$HERMES_HOME/logs/kit-bootstrap.log"
+
+exec 9>"$HERMES_HOME/.kit-bootstrap.lock"
+flock 9
+
+if hermes_installed; then
+  echo "Hermes already installed: $("$HERMES_REAL_BIN" --version 2>/dev/null | head -n1)"
+  exit 0
+fi
+
+channel="${HERMES_KIT_CHANNEL:-stable}"
+flags=(--non-interactive --no-gateway-service --skip-computer-use --channel "$channel")
+case "${HERMES_KIT_BROWSER:-true}" in
+  false|0|no) flags+=(--skip-browser) ;;
+esac
+
+echo "Installing Hermes ($channel) into $HERMES_HOME ... (log: $log)"
+tmp="$(mktemp -d)"
+trap 'rm -rf "$tmp"' EXIT
+curl -fsSL --retry 3 https://hermesagent.com/install.sh -o "$tmp/install.sh"
+rc=0
+{
+  echo "=== hermes-bootstrap $(date -u +%FT%TZ) flags: ${flags[*]}"
+  cd "$HOME"
+  HERMES_HOME="$HERMES_HOME" bash "$tmp/install.sh" "${flags[@]}"
+} >>"$log" 2>&1 || rc=$?
+
+# The installer exits non-zero when an *optional* app product (the web
+# dashboard) fails to build — typically a Node OOM below ~4 GB RAM — even
+# though the CLI, gateway and environments are fully installed. Don't fail
+# sandbox creation for that; `hermes update` retries the build later.
+if [ "$rc" -ne 0 ]; then
+  if hermes_installed && "$HERMES_REAL_BIN" --version >/dev/null 2>&1; then
+    echo "warning: installer exited $rc but Hermes is usable; optional parts failed:" >&2
+    grep -E "✗|⚠" "$log" | tail -n 5 | cut -c1-200 >&2
+  else
+    echo "Hermes install failed (exit $rc); last lines of $log:" >&2
+    tail -n 30 "$log" | cut -c1-300 >&2
+    exit 1
+  fi
+fi
+
+if ! hermes_installed; then
+  echo "Installer finished but $HERMES_REAL_BIN is missing; see $log" >&2
+  exit 1
+fi
+# A failed *web dashboard* build (Node OOM on small sandboxes) is non-fatal
+# upstream; surface it so it isn't mysterious later.
+if grep -q "web UI build failed" "$log"; then
+  echo "note: Hermes's optional web UI failed to build (usually low memory). Re-run later with 'hermes update' on a larger sandbox." >&2
+fi
+echo "Installed: $("$HERMES_REAL_BIN" --version 2>/dev/null | head -n1)"

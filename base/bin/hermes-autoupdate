@@ -1,0 +1,53 @@
+#!/bin/bash
+# supervisord program: runs `hermes update --yes` about once a day.
+#
+# `hermes update` is a no-op when already current. When it does move the
+# checkout, the gateway (started with --external-supervisor) drains and exits
+# 75, and supervisord relaunches it on the new code.
+#
+# Opt out with the kit arg autoUpdate=false (HERMES_KIT_AUTOUPDATE=false); the
+# program then parks (exit 0). Hermes serialises concurrent updates itself, so
+# a manual `hermes update` while this is running is refused, not corrupting.
+set -uo pipefail
+. /opt/hermes-signal/bin/hermes-signal-lib
+export HOME="${HOME:-/home/agent}"
+
+case "${HERMES_KIT_AUTOUPDATE:-true}" in
+  false|0|no|off) echo "hermes-autoupdate: disabled (autoUpdate=false). Parking."; exit 0 ;;
+esac
+
+interval=86400   # after a successful update
+retry=21600      # after a failed one
+settle=300       # let boot and the first session finish before touching the checkout
+state="$HERMES_HOME/.kit-autoupdate-next"   # epoch seconds of the next attempt
+
+log() { printf '%s hermes-autoupdate: %s\n' "$(date -u +%FT%TZ)" "$*"; }
+
+# A fresh install is already current: first attempt is a day after it was made.
+[ -f "$state" ] || echo $(( $(date +%s) + interval )) > "$state"
+
+sleep "$settle"
+while :; do
+  next="$(cat "$state" 2>/dev/null)"
+  [[ "$next" =~ ^[0-9]+$ ]] || next=0
+  now="$(date +%s)"
+  [ "$next" -gt "$now" ] && sleep $(( next - now ))
+
+  if ! hermes_installed; then
+    log "Hermes not installed yet; waiting"
+    sleep 600
+    continue
+  fi
+
+  log "running: hermes update --yes"
+  "$HERMES_REAL_BIN" update --yes </dev/null 2>&1
+  rc=$?
+  if [ "$rc" -eq 0 ]; then
+    wait=$interval
+    log "finished ($("$HERMES_REAL_BIN" --version 2>/dev/null | head -n1))"
+  else
+    wait=$retry
+    log "failed (exit $rc); retrying in $(( retry / 3600 ))h. Full log: $HERMES_HOME/logs/update.log"
+  fi
+  echo $(( $(date +%s) + wait )) > "$state"
+done

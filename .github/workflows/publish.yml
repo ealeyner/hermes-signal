@@ -1,0 +1,213 @@
+name: publish
+
+# Daily: find the latest Hermes release, rebuild the base image on the current
+# sbx/shell, prove on amd64 and arm64 that signal-cli works and that Hermes's
+# installer and CLI still match what the kit expects, then publish the base
+# image and the kit to Docker Hub.
+#
+# Hermes itself is not in the image: sandboxes install it into their ~/.hermes
+# volume at creation and update it with `hermes update` (daily, in-sandbox; see
+# base/bin/hermes-autoupdate). What this workflow keeps fresh is everything
+# around it, and it refuses to publish if the newest Hermes breaks the kit.
+#
+# Setup (repo Settings > Secrets and variables > Actions):
+#   secret   DOCKERHUB_USERNAME   Docker Hub user that owns the repos
+#   secret   DOCKERHUB_TOKEN      access token with Read & Write on the repos
+#   variable DOCKERHUB_NAMESPACE  optional: org/namespace if not the username
+# Without them the workflow reports that and stops without failing.
+
+on:
+  schedule:
+    - cron: "23 5 * * *"
+  workflow_dispatch:
+    inputs:
+      force:
+        description: Publish even if nothing changed
+        type: boolean
+        default: false
+  push:
+    branches: [main]
+    paths:
+      - base/**
+      - kit/**
+      - scripts/**
+      - .github/workflows/publish.yml
+
+concurrency:
+  group: publish
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+env:
+  NS: ${{ vars.DOCKERHUB_NAMESPACE || secrets.DOCKERHUB_USERNAME }}
+  HERMES_REPO: NousResearch/hermes-agent
+  SBX_SHELL: docker.io/sbx/shell:latest
+
+jobs:
+  prepare:
+    runs-on: ubuntu-24.04
+    outputs:
+      publish: ${{ steps.plan.outputs.publish }}
+      hermes: ${{ steps.plan.outputs.hermes }}
+      shell_digest: ${{ steps.plan.outputs.shell_digest }}
+      fp: ${{ steps.plan.outputs.fp }}
+      date: ${{ steps.plan.outputs.date }}
+      kit_version: ${{ steps.plan.outputs.kit_version }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Plan
+        id: plan
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          HAVE_TOKEN: ${{ secrets.DOCKERHUB_TOKEN != '' }}
+          FORCE: ${{ inputs.force }}
+        run: |
+          set -euo pipefail
+          if [ -z "$NS" ] || [ "$HAVE_TOKEN" != true ]; then
+            echo "::notice::DOCKERHUB_USERNAME/DOCKERHUB_TOKEN are not configured; nothing to publish."
+            echo "publish=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          hermes="$(gh api "repos/$HERMES_REPO/releases/latest" --jq .tag_name)"
+          shell_digest="$(docker buildx imagetools inspect "$SBX_SHELL" --format '{{.Manifest.Digest}}')"
+          kit_version="$(sed -n 's/^version: *"\{0,1\}\([0-9][^"]*\)"\{0,1\} *$/\1/p' kit/hermes-signal.yaml | head -n1)"
+
+          # Everything that determines the published bytes or the verdict of the smoke test.
+          fp="$({
+            echo "$shell_digest"; echo "$hermes"
+            git ls-files base kit scripts | LC_ALL=C sort | xargs sha256sum
+          } | sha256sum | cut -c1-12)"
+
+          # signal-cli older than ~2 months can stop working against Signal's servers.
+          pinned="$(sed -n 's/^ARG SIGNAL_CLI_VERSION=//p' base/Dockerfile)"
+          latest="$(gh api repos/AsamK/signal-cli/releases/latest --jq '.tag_name | ltrimstr("v")')"
+          if [ "$pinned" != "$latest" ]; then
+            echo "::warning title=signal-cli is behind::base/Dockerfile pins $pinned, latest is $latest. Bump SIGNAL_CLI_VERSION, SIGNAL_CLI_SHA256, LIBSIGNAL_VERSION and LIBSIGNAL_ARM64_SHA256."
+          fi
+
+          publish=true
+          if [ "$FORCE" != true ] && docker buildx imagetools inspect "docker.io/$NS/hermes-signal:fp-$fp" >/dev/null 2>&1; then
+            echo "::notice::Nothing changed (Hermes $hermes, sbx/shell ${shell_digest:7:12}, repo files): fp-$fp is already published."
+            publish=false
+          fi
+
+          {
+            echo "publish=$publish"
+            echo "hermes=$hermes"
+            echo "shell_digest=$shell_digest"
+            echo "fp=$fp"
+            echo "date=$(date -u +%Y%m%d)"
+            echo "kit_version=$kit_version"
+          } >> "$GITHUB_OUTPUT"
+
+  base:
+    needs: prepare
+    if: needs.prepare.outputs.publish == 'true'
+    strategy:
+      fail-fast: true
+      matrix:
+        include:
+          - { arch: amd64, runner: ubuntu-24.04 }
+          - { arch: arm64, runner: ubuntu-24.04-arm }
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+      - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          username: ${{ secrets.DOCKERHUB_USERNAME }}
+          password: ${{ secrets.DOCKERHUB_TOKEN }}
+
+      - name: Build base (${{ matrix.arch }}) on pinned sbx/shell
+        env:
+          SHELL_DIGEST: ${{ needs.prepare.outputs.shell_digest }}
+          HERMES: ${{ needs.prepare.outputs.hermes }}
+        run: |
+          docker buildx build base/ \
+            --platform "linux/${{ matrix.arch }}" \
+            --build-arg "BASE_IMAGE=${SBX_SHELL%:*}@${SHELL_DIGEST}" \
+            --label "org.opencontainers.image.source=https://github.com/${{ github.repository }}" \
+            --label "org.opencontainers.image.revision=${{ github.sha }}" \
+            --label "io.github.mcavage.hermes-signal.tested-hermes=${HERMES}" \
+            --load -t base-under-test
+
+      - name: Smoke test (signal-cli, Hermes install, supervisord)
+        env:
+          HERMES: ${{ needs.prepare.outputs.hermes }}
+        run: scripts/smoke.sh base-under-test "$HERMES"
+
+      - name: Push per-arch image
+        env:
+          FP: ${{ needs.prepare.outputs.fp }}
+        run: |
+          ref="docker.io/$NS/hermes-signal-base:ci-$FP-${{ matrix.arch }}"
+          docker tag base-under-test "$ref"
+          docker push "$ref"
+
+  publish:
+    needs: [prepare, base]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    env:
+      FP: ${{ needs.prepare.outputs.fp }}
+      DATE: ${{ needs.prepare.outputs.date }}
+      HERMES: ${{ needs.prepare.outputs.hermes }}
+      KIT_VERSION: ${{ needs.prepare.outputs.kit_version }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+      - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          username: ${{ secrets.DOCKERHUB_USERNAME }}
+          password: ${{ secrets.DOCKERHUB_TOKEN }}
+      - uses: docker/sandbox-kit-spec/actions/setup-tck@7c8b7cd53acc7271184b5c66ab0acb9613df56c7 # v3.0.0-m.14
+        with:
+          version: v3.0.0-m.14
+
+      - name: Publish multi-arch base image
+        id: base
+        run: |
+          set -euo pipefail
+          repo="docker.io/$NS/hermes-signal-base"
+          docker buildx imagetools create \
+            -t "$repo:latest" -t "$repo:$DATE" -t "$repo:fp-$FP" \
+            "$repo:ci-$FP-amd64" "$repo:ci-$FP-arm64"
+          digest="$(docker buildx imagetools inspect "$repo:fp-$FP" --format '{{.Manifest.Digest}}')"
+          echo "ref=$repo@$digest" >> "$GITHUB_OUTPUT"
+
+      - name: Build and push the kit on that exact base
+        id: kit
+        run: |
+          set -euo pipefail
+          repo="docker.io/$NS/hermes-signal"
+          docker buildx build kit/ -f kit/hermes-signal.yaml \
+            --build-arg "base=${{ steps.base.outputs.ref }}" \
+            --platform linux/amd64,linux/arm64 \
+            --provenance=mode=min \
+            -t "$repo:latest" -t "$repo:$DATE" -t "$repo:fp-$FP" -t "$repo:$KIT_VERSION" \
+            --push
+          digest="$(docker buildx imagetools inspect "$repo:fp-$FP" --format '{{.Manifest.Digest}}')"
+          echo "ref=$repo@$digest" >> "$GITHUB_OUTPUT"
+
+      - name: Validate the published kit
+        run: kit-tck validate "${{ steps.kit.outputs.ref }}"
+
+      - name: Summary
+        run: |
+          {
+            echo "### Published"
+            echo
+            echo "- Hermes release tested against: \`$HERMES\`"
+            echo "- Base: \`${{ steps.base.outputs.ref }}\`"
+            echo "- Kit: \`${{ steps.kit.outputs.ref }}\` (tags: latest, $DATE, $KIT_VERSION, fp-$FP)"
+            echo
+            echo "Run it: \`sbx run $NS/hermes-signal:latest\`"
+            echo
+            echo "Docker Hub repos must be public for the web console."
+          } >> "$GITHUB_STEP_SUMMARY"
