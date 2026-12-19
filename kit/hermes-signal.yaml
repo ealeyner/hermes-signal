@@ -29,6 +29,11 @@ args:
     enum: ["true", "false"]
     description: Run `hermes update --yes` about every 12 hours inside the sandbox
     env: HERMES_KIT_AUTOUPDATE
+  isolation:
+    default: none
+    enum: [none, containers]
+    description: "containers: run Hermes and signal-cli in separate locked-down containers (read-only rootfs, no capabilities, egress only through the sandbox proxy); the Signal keys never share a container with the agent. none: everything in the sandbox, as before."
+    env: HERMES_KIT_ISOLATION
   channel:
     default: stable
     enum: [stable, main]
@@ -80,6 +85,14 @@ capabilities:
     config:
       path: /home/agent/.hermes
       size: 20g
+      mode: "0700"
+
+  # isolation=containers: the Signal identity keys. Only the signal container
+  # mounts this; the agent's container never sees it. Unused when isolation=none.
+  - type: com.docker.sandbox/volume@1
+    config:
+      path: /var/lib/hermes-signal/signal-cli
+      size: 1g
       mode: "0700"
 
   # Locally, keep the sandbox (and so the gateway) alive after you detach.
@@ -152,6 +165,11 @@ capabilities:
           - "*.signal.org:443"
           # skills hub (hermes skills browse/install)
           - skills.sh:443
+          # isolation=containers: the sandbox's Docker engine pulls the kit's own image
+          - registry-1.docker.io:443
+          - auth.docker.io:443
+          - production.cloudflare.docker.com:443
+          - "*.r2.cloudflarestorage.com:443"
 
   # Provider keys stay on the host; the proxy injects them. All optional:
   # bind whichever you use (`sbx secret set anthropic|openai`,
@@ -207,6 +225,19 @@ capabilities:
   - type: com.docker.sandbox/lifecycle@1
     config:
       install:
+        # Record the isolation mode for every script (scripts can't see kit args
+        # later), and give the signal data directory to the signal container's uid.
+        - command: |
+            set -eu
+            mode="${HERMES_KIT_ISOLATION:-none}"
+            printf '%s\n' "$mode" > /etc/hermes-signal/isolation
+            if [ "$mode" = containers ]; then
+              install -d -m 0755 /var/lib/hermes-signal
+              install -d -o 1001 -g 1001 -m 0700 /var/lib/hermes-signal/signal-cli
+            fi
+          user: "0"
+          env: [HERMES_KIT_ISOLATION]
+          description: Record the isolation mode and prepare the signal data directory
         # A fresh volume mounts root-owned and hides the image's directory.
         - command: |
             set -eu
@@ -239,8 +270,8 @@ capabilities:
           user: "1000"
           # Proxy vars are listed explicitly: supervisord and the gateway inherit
           # this env, and credential injection only happens through the proxy.
-          env: [HOME, HERMES_HOME, HERMES_KIT_PROVIDER, HERMES_KIT_MODEL, HERMES_KIT_AUTOUPDATE, SBX_CRED_ANTHROPIC_MODE, SBX_CRED_OPENAI_MODE, SBX_CRED_OPENROUTER_MODE, SSL_CERT_FILE, REQUESTS_CA_BUNDLE, HTTPS_PROXY, HTTP_PROXY, NO_PROXY, https_proxy, http_proxy, no_proxy, JAVA_TOOL_OPTIONS]
-          description: Start supervisord (signal-cli + Hermes gateway)
+          env: [HOME, HERMES_HOME, HERMES_KIT_PROVIDER, HERMES_KIT_MODEL, HERMES_KIT_AUTOUPDATE, HERMES_KIT_SKILLS_REPO, HERMES_KIT_SKILLS_REF, WORKSPACE_DIR, SBX_AGENT, ANTHROPIC_API_KEY, OPENAI_API_KEY, OPENROUTER_API_KEY, NODE_USE_ENV_PROXY, SBX_CRED_ANTHROPIC_MODE, SBX_CRED_OPENAI_MODE, SBX_CRED_OPENROUTER_MODE, SSL_CERT_FILE, REQUESTS_CA_BUNDLE, HTTPS_PROXY, HTTP_PROXY, NO_PROXY, https_proxy, http_proxy, no_proxy, JAVA_TOOL_OPTIONS]
+          description: Start the services (supervisord with signal-cli + Hermes gateway, or the two containers)
         # Fast-forward the external skills checkout if it has no local edits.
         - command: [/opt/hermes-signal/bin/hermes-skills-sync]
           user: "1000"
@@ -260,10 +291,16 @@ capabilities:
           `hermes update` (also run automatically about every 12 hours unless the kit arg
           `autoUpdate` is false); the supervised gateway restarts itself on the new code.
         - There is no systemd. Long-running processes run under supervisord:
-          `signal-cli` (HTTP daemon on 127.0.0.1:8080) and the Hermes gateway. Use
-          `hermes-signal status|doctor|logs|restart` or `hermes gateway restart`.
-          Never start a second gateway with `hermes gateway run` or `nohup`.
-        - Signal: link with `hermes-signal link +E164`; allowlist with
+          the Hermes gateway (and, unless isolation=containers, `signal-cli` on
+          127.0.0.1:8080). Use `hermes gateway restart`; never start a second gateway
+          with `hermes gateway run` or `nohup`.
+        - With isolation=containers you are inside a locked-down container (no root,
+          no Docker, read-only system files; writable: `~/.hermes`, the workspace,
+          `/tmp`) and signal-cli runs in a different container at `http://signal:8080`
+          whose data you cannot and should not try to reach. Signal admin
+          (`hermes-signal link|doctor|restart`) is done by the human from the
+          sandbox's admin shell, not from here.
+        - Signal (isolation=none): link with `hermes-signal link +E164`; allowlist with
           `hermes-signal allow`. Account data is in `~/.hermes/signal-cli` — never
           print, copy, or stream the local signal-cli daemon for other purposes.
         - Provider credentials are proxy-managed placeholders. Don't print, replace or

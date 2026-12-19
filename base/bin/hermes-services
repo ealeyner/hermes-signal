@@ -6,6 +6,17 @@ set -uo pipefail
 . /opt/hermes-signal/bin/hermes-signal-lib
 export HOME="${HOME:-/home/agent}"
 
+# isolation=containers: the containers are the services.
+if [ "$HS_ROLE" = sandbox ] && in_containers; then
+  case "${1:-status}" in
+    start)  exec /opt/hermes-signal/bin/hermes-containers up ;;
+    stop)   exec /opt/hermes-signal/bin/hermes-containers down ;;
+    *)      exec /opt/hermes-signal/bin/hermes-containers status ;;
+  esac
+fi
+# Inside the hermes container supervisord is PID 1 and already running.
+[ "$HS_ROLE" = hermes-container ] && [ "${1:-}" = start ] && exit 0
+
 case "${1:-status}" in
   start)
     /opt/hermes-signal/bin/hermes-cred-resolve || echo "hermes-services: credential resolve failed (continuing)" >&2

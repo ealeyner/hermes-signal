@@ -3,36 +3,74 @@
 #
 #   hermes-signal link +15551234567 [device-name]   link as a secondary device (QR)
 #   hermes-signal allow +1555...[,+1555...]          set SIGNAL_ALLOWED_USERS
-#   hermes-signal status                             supervisor + daemon health
+#   hermes-signal status                             service health
 #   hermes-signal doctor                             end-to-end checks
 #   hermes-signal logs [signal|gateway|bootstrap|autoupdate]    tail logs
-#   hermes-signal restart [signal|gateway|all]
-#   hermes-signal update-cli <version> <sha256>      install a newer signal-cli on the volume
+#   hermes-signal restart [signal|gateway|autoupdate|all]
+#   hermes-signal update-cli <version> <sha256>      (isolation=none) install a newer signal-cli on the volume
+#   hermes-signal upgrade [image-ref]                (isolation=containers) pull a newer image and recreate the containers
+#   hermes-signal reset                              (isolation=containers) forget the local Signal link
+#
+# With isolation=containers, run this from the sandbox admin shell
+# (`sbx exec -it <name> bash`); signal-cli and Hermes live in their own containers.
 set -uo pipefail
 . /opt/hermes-signal/bin/hermes-signal-lib
 export HOME="${HOME:-/home/agent}"
 
 die() { echo "hermes-signal: $*" >&2; exit 1; }
 need_e164() { [[ "$1" =~ ^\+[1-9][0-9]{6,14}$ ]] || die "'$1' is not an E.164 number like +15551234567"; }
-ensure_services() { supervisor_running || hermes-services start >/dev/null; }
+if in_containers && [ "$HS_ROLE" != sandbox ]; then
+  die "run this from the sandbox admin shell (sbx exec -it <name> bash); it needs the Docker socket, which the agent's container deliberately doesn't have"
+fi
+
+ensure_services() {
+  if in_containers; then /opt/hermes-signal/bin/hermes-containers ensure >/dev/null
+  else supervisor_running || hermes-services start >/dev/null; fi
+}
+# supervisorctl for the Hermes gateway / autoupdate programs.
+gwctl() {
+  if in_containers; then docker exec "$HS_HERMES_CTR" supervisorctl -c /etc/hermes-signal/supervisord-hermes.conf "$@"
+  else sctl "$@"; fi
+}
+# The linked account's number, or nothing.
+sig_account() {
+  if in_containers; then docker exec "$HS_SIGNAL_CTR" /opt/hermes-signal/bin/signal-container-account 2>/dev/null
+  else
+    local f="$HS_SIGNAL_DATA/data/accounts.json"
+    [ -f "$f" ] && python3 -I -c 'import json,sys
+for a in json.load(open(sys.argv[1])).get("accounts",[]):
+    print(a.get("number","")); break' "$f" 2>/dev/null
+  fi
+}
+signal_cli() {  # run signal-cli where the Signal data lives
+  if in_containers; then docker exec -i "$HS_SIGNAL_CTR" /opt/hermes-signal/bin/signal-cli-run "$@"
+  else signal-cli-run "$@"; fi
+}
+api_url() { if in_containers; then echo "http://signal:8080"; else echo "${SIGNAL_HTTP_URL:-http://127.0.0.1:8080}"; fi; }
+api_check() {  # signal-cli's health endpoint as Hermes sees it
+  if in_containers; then docker exec "$HS_HERMES_CTR" curl -fsS --noproxy '*' --max-time 3 "$(api_url)/api/v1/check" >/dev/null 2>&1
+  else curl -fsS --noproxy '*' --max-time 3 "$(api_url)/api/v1/check" >/dev/null 2>&1; fi
+}
 
 cmd_link() {
-  local acct="${1:-}" name="${2:-hermes-sandbox}" uri="" line
+  local acct="${1:-}" name="${2:-hermes-sandbox}" uri="" line linked
   [ -n "$acct" ] || die "usage: hermes-signal link +15551234567 [device-name]"
   need_e164 "$acct"
   ensure_services
   # The daemon holds the account store lock; stop it while linking.
-  sctl stop signal-cli >/dev/null 2>&1 || true
+  in_containers || sctl stop signal-cli >/dev/null 2>&1 || true
 
-  if signal_linked "$acct"; then
-    echo "$acct is already linked. To re-link, remove it from the phone's Linked Devices,"
-    echo "then: rm -rf '$SIGNAL_CLI_CONFIG' && hermes-signal link $acct"
+  linked="$(sig_account)"
+  if [ -n "$linked" ]; then
+    echo "$linked is already linked. To re-link, remove it from the phone's Linked Devices,"
+    if in_containers; then echo "then: hermes-signal reset && hermes-signal link $acct"
+    else echo "then: rm -rf '$HS_SIGNAL_DATA' && hermes-signal link $acct"; fi
   else
     echo "Open Signal on the phone for $acct → Settings → Linked devices → Link new device,"
     echo "then scan this code (it expires after a few minutes):"
     echo
-    # Read signal-cli output line by line: first line is the sgnl:// URI, then
-    # it blocks until the phone confirms and prints "Associated with: ...".
+    # First line is the sgnl:// URI, then it blocks until the phone confirms and
+    # prints "Associated with: ...".
     while IFS= read -r line; do
       case "$line" in
         sgnl://linkdevice*)
@@ -47,18 +85,24 @@ cmd_link() {
         *JAVA_TOOL_OPTIONS*) ;;
         *) [ -n "$line" ] && echo "  $line" ;;
       esac
-    done < <(signal-cli-run link -n "$name" 2>&1)
-    signal_linked "$acct" || die "linking did not complete for $acct (wrong phone? QR expired?). Try again."
+    done < <(signal_cli link -n "$name" 2>&1)
+    linked="$(sig_account)"
+    [ -n "$linked" ] || die "linking did not complete for $acct (wrong phone? QR expired?). Try again."
   fi
 
-  env_set SIGNAL_ACCOUNT "$acct"
-  env_set SIGNAL_HTTP_URL "${SIGNAL_HTTP_URL:-http://127.0.0.1:8080}"
+  env_set SIGNAL_ACCOUNT "$linked"
+  env_set SIGNAL_HTTP_URL "$(api_url)"
   if [ -z "$(env_get SIGNAL_ALLOWED_USERS)" ]; then
-    env_set SIGNAL_ALLOWED_USERS "$acct"
-    echo "SIGNAL_ALLOWED_USERS defaulted to $acct (yourself). Add others with: hermes-signal allow +1...,+1..."
+    env_set SIGNAL_ALLOWED_USERS "$linked"
+    echo "SIGNAL_ALLOWED_USERS defaulted to $linked (yourself). Add others with: hermes-signal allow +1...,+1..."
   fi
-  sctl start signal-cli >/dev/null
-  sctl restart hermes-gateway >/dev/null 2>&1 || sctl start hermes-gateway >/dev/null 2>&1 || true
+  if in_containers; then
+    echo "Waiting for the signal-cli daemon to pick up the account..."
+    for _ in $(seq 1 30); do api_check && break; sleep 2; done
+  else
+    sctl start signal-cli >/dev/null
+  fi
+  gwctl restart hermes-gateway >/dev/null 2>&1 || gwctl start hermes-gateway >/dev/null 2>&1 || true
   echo
   echo "Linked. Message the bot from an allowed number (or 'Note to Self' if you linked your own"
   echo "account). Check health with: hermes-signal doctor"
@@ -69,25 +113,22 @@ cmd_allow() {
   [ -n "$list" ] || die "usage: hermes-signal allow +15551234567[,+15557654321]"
   env_set SIGNAL_ALLOWED_USERS "$list"
   ensure_services
-  sctl restart hermes-gateway >/dev/null 2>&1 || true
+  gwctl restart hermes-gateway >/dev/null 2>&1 || true
   echo "SIGNAL_ALLOWED_USERS=$list (gateway restarted)"
 }
 
 cmd_status() {
   hermes-services status
   echo
-  local url="${SIGNAL_HTTP_URL:-http://127.0.0.1:8080}"
-  if curl -fsS --noproxy '*' --max-time 3 "$url/api/v1/check" >/dev/null 2>&1; then
-    echo "signal-cli daemon: healthy at $url"
-  else
-    echo "signal-cli daemon: not answering at $url"
-  fi
+  if api_check; then echo "signal-cli daemon: healthy at $(api_url)"
+  else echo "signal-cli daemon: not answering at $(api_url)"; fi
 }
 
 check() { if eval "$2" >/dev/null 2>&1; then printf '  ok    %s\n' "$1"; else printf '  FAIL  %s\n        → %s\n' "$1" "$3"; fi; }
 
 cmd_doctor() {
-  local acct url; acct="$(env_get SIGNAL_ACCOUNT)"; url="${SIGNAL_HTTP_URL:-http://127.0.0.1:8080}"
+  local acct url; acct="$(env_get SIGNAL_ACCOUNT)"; url="$(api_url)"
+  if in_containers; then cmd_doctor_containers; return; fi
   echo "Hermes"
   check "installed in volume ($HERMES_REAL_BIN)" "hermes_installed" "run: hermes-bootstrap"
   hermes_installed && echo "        $("$HERMES_REAL_BIN" --version 2>/dev/null | head -n1)"
@@ -96,12 +137,7 @@ cmd_doctor() {
   local gpid; gpid="$(sctl pid hermes-gateway 2>/dev/null)"
   check "gateway process has HTTPS_PROXY (needed for credential injection)" "[ -n \"$gpid\" ] && tr '\\0' '\\n' < /proc/$gpid/environ | grep -qiE '^https_proxy=.+'" "startup hook ran without proxy env; model calls will 401. Restart: hermes-services stop && hermes-services start (from an sbx session)"
   check "gateway process has SSL_CERT_FILE (trusts the proxy CA)" "[ -n \"$gpid\" ] && tr '\\0' '\\n' < /proc/$gpid/environ | grep -qE '^SSL_CERT_FILE=.+'" "startup hook env dropped it; restart: hermes-services stop && hermes-services start"
-  if sctl status hermes-autoupdate 2>/dev/null | grep -q RUNNING; then
-    local nx; nx="$(cat "$HERMES_HOME/.kit-autoupdate-next" 2>/dev/null)"
-    [[ "$nx" =~ ^[0-9]+$ ]] && echo "        auto-update (12 h): on, next attempt $(date -u -d "@$nx" +%FT%TZ 2>/dev/null || echo "epoch $nx") (hermes-signal logs autoupdate)"
-  else
-    echo "        auto-update (12 h): off (kit arg autoUpdate=false)"
-  fi
+  doctor_autoupdate
   check "TLS to github.com (update path, proxy CA trusted)" "curl -fsS -o /dev/null --max-time 10 https://api.github.com" "check SSL_CERT_FILE and the kit network policy"
   echo "Signal"
   check "java 25+" "java -version 2>&1 | grep -qE 'version \"(2[5-9]|[3-9][0-9])'" "base image is missing openjdk-25"
@@ -111,15 +147,50 @@ cmd_doctor() {
   check "SIGNAL_ACCOUNT set" "[ -n '$acct' ]" "run: hermes-signal link +1..."
   [ -n "$acct" ] && check "account linked locally" "signal_linked '$acct'" "run: hermes-signal link $acct"
   check "allowlist configured" "[ -n \"\$(env_get SIGNAL_ALLOWED_USERS)\" ] || [ \"\$(env_get SIGNAL_ALLOW_ALL_USERS)\" = true ]" "run: hermes-signal allow +1... (otherwise strangers get pairing codes)"
-  check "signal-cli daemon healthy ($url)" "curl -fsS --noproxy '*' --max-time 3 $url/api/v1/check" "hermes-signal logs signal"
+  check "signal-cli daemon healthy ($url)" "api_check" "hermes-signal logs signal"
   echo "Credentials"
-  sed 's/^/        /' "$HERMES_HOME/credential-auth.env" 2>/dev/null || echo "        (no placeholders unset)"
+  sed 's/^/        /' "$HS_CRED_ENV" 2>/dev/null || echo "        (no placeholders unset)"
+}
+
+doctor_autoupdate() {
+  if gwctl status hermes-autoupdate 2>/dev/null | grep -q RUNNING; then
+    local nx; nx="$(cat "$HERMES_HOME/.kit-autoupdate-next" 2>/dev/null)"
+    [[ "$nx" =~ ^[0-9]+$ ]] && echo "        auto-update (12 h): on, next attempt $(date -u -d "@$nx" +%FT%TZ 2>/dev/null || echo "epoch $nx") (hermes-signal logs autoupdate)"
+  else
+    echo "        auto-update (12 h): off (kit arg autoUpdate=false)"
+  fi
+}
+
+cmd_doctor_containers() {
+  local acct; acct="$(sig_account)"
+  local H="docker exec $HS_HERMES_CTR" S="docker exec $HS_SIGNAL_CTR" gpid
+  echo "Containers (isolation=containers)"
+  /opt/hermes-signal/bin/hermes-containers check | sed 's/^/ /'
+  echo "Hermes"
+  check "Hermes installed in the volume" "$H test -x $HERMES_REAL_BIN" "docker logs $HS_HERMES_CTR"
+  echo "        $($H "$HERMES_REAL_BIN" --version 2>/dev/null | head -n1)"
+  check "gateway RUNNING" "gwctl status hermes-gateway | grep -q RUNNING" "hermes-signal logs gateway (exit 78 = no platform configured yet)"
+  gpid="$(gwctl pid hermes-gateway 2>/dev/null)"
+  check "gateway process has HTTPS_PROXY" "$H sh -c \"tr '\\0' '\\n' < /proc/$gpid/environ | grep -qiE '^https_proxy=.+'\"" "container was created without proxy env; hermes-containers up"
+  doctor_autoupdate
+  check "TLS to github.com through the proxy (update path)" "$H curl -fsS -o /dev/null --max-time 10 https://api.github.com" "check the kit network policy"
+  echo "Signal"
+  check "signal container runs Java 25+" "$S java -version 2>&1 | grep -qE 'version \"(2[5-9]|[3-9][0-9])'" "image problem; hermes-signal upgrade"
+  echo "        $($S /opt/hermes-signal/bin/signal-cli-run --version 2>/dev/null | grep -v JAVA_TOOL)"
+  check "reach chat.signal.org:443 through the egress proxy" "$S curl -ksS -o /dev/null --max-time 10 https://chat.signal.org/" "add *.signal.org:443 to the network policy"
+  check "an account is linked (in the signal container)" "[ -n '$acct' ]" "run: hermes-signal link +1..."
+  check "allowlist configured" "[ -n \"\$(env_get SIGNAL_ALLOWED_USERS)\" ] || [ \"\$(env_get SIGNAL_ALLOW_ALL_USERS)\" = true ]" "run: hermes-signal allow +1... (otherwise strangers get pairing codes)"
+  check "signal-cli API answers Hermes at $(api_url)" "api_check" "hermes-signal logs signal"
+  echo "Credentials"
+  $H cat /tmp/credential-auth.env 2>/dev/null | sed 's/^/        /' || echo "        (none)"
 }
 
 cmd_logs() {
   local d="$HERMES_HOME/logs"
   case "${1:-gateway}" in
-    signal)    tail -n 100 -F "$d/supervisor/signal-cli.log" ;;
+    signal)
+      if in_containers; then exec docker logs --tail 100 -f "$HS_SIGNAL_CTR"
+      else tail -n 100 -F "$d/supervisor/signal-cli.log"; fi ;;
     gateway)   tail -n 100 -F "$d/supervisor/gateway.log" ;;
     bootstrap) tail -n 100 -F "$d/kit-bootstrap.log" ;;
     autoupdate) tail -n 100 -F "$d/supervisor/autoupdate.log" ;;
@@ -130,18 +201,22 @@ cmd_logs() {
 cmd_restart() {
   ensure_services
   case "${1:-all}" in
-    signal)  sctl restart signal-cli ;;
-    gateway) sctl restart hermes-gateway ;;
-    all)     sctl restart signal-cli hermes-gateway ;;
-    autoupdate) sctl restart hermes-autoupdate ;;
+    signal)
+      if in_containers; then docker restart "$HS_SIGNAL_CTR" >/dev/null; else sctl restart signal-cli; fi ;;
+    gateway)  gwctl restart hermes-gateway ;;
+    autoupdate) gwctl restart hermes-autoupdate ;;
+    all)
+      if in_containers; then docker restart "$HS_SIGNAL_CTR" >/dev/null; gwctl restart hermes-gateway
+      else sctl restart signal-cli hermes-gateway; fi ;;
     *) die "restart: signal|gateway|autoupdate|all" ;;
   esac
 }
 
-# signal-cli releases go stale after ~2 months (Signal server changes). The
-# image ships one version; this installs a newer one onto the persistent volume
-# without rebuilding. signal-cli-run prefers it automatically.
+# isolation=none: signal-cli releases go stale after ~2 months (Signal server
+# changes). The image ships one version; this installs a newer one onto the
+# persistent volume without rebuilding. signal-cli-run prefers it automatically.
 cmd_update_cli() {
+  in_containers && die "isolation=containers: use 'hermes-signal upgrade' (images are rebuilt every 12 h)"
   local v="${1:-}" sha="${2:-}" dir arch
   [ -n "$v" ] && [ -n "$sha" ] || die "usage: hermes-signal update-cli <version> <sha256>   (sha256 of signal-cli-<version>.tar.gz from the GitHub release)"
   arch="$(uname -m)"
@@ -159,6 +234,21 @@ cmd_update_cli() {
   echo "signal-cli $v active (revert: rm $HERMES_HOME/opt/signal-cli/current && hermes-signal restart signal)"
 }
 
+cmd_upgrade() {
+  in_containers || die "only meaningful with isolation=containers (the image is the sandbox's own in isolation=none)"
+  exec /opt/hermes-signal/bin/hermes-containers upgrade "$@"
+}
+
+cmd_reset() {
+  in_containers || die "isolation=none: rm -rf '$HS_SIGNAL_DATA'"
+  read -r -p "Forget the local Signal link? (remove the device from the phone's Linked devices too) [y/N] " a
+  [ "$a" = y ] || exit 1
+  docker stop "$HS_SIGNAL_CTR" >/dev/null 2>&1
+  sudo -n sh -c 'rm -rf /var/lib/hermes-signal/signal-cli/* /var/lib/hermes-signal/signal-cli/.[!.]*' 2>/dev/null
+  docker start "$HS_SIGNAL_CTR" >/dev/null
+  echo "Signal data removed. Link again with: hermes-signal link +1..."
+}
+
 case "${1:-}" in
   link)       shift; cmd_link "$@" ;;
   allow)      shift; cmd_allow "$@" ;;
@@ -167,5 +257,7 @@ case "${1:-}" in
   logs)       shift; cmd_logs "$@" ;;
   restart)    shift; cmd_restart "$@" ;;
   update-cli) shift; cmd_update_cli "$@" ;;
-  *) sed -n '2,11p' "$0" | sed 's/^# \{0,1\}//'; exit 2 ;;
+  upgrade)    shift; cmd_upgrade "$@" ;;
+  reset)      cmd_reset ;;
+  *) sed -n '2,13p' "$0" | sed 's/^# \{0,1\}//'; exit 2 ;;
 esac

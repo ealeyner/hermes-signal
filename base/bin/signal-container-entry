@@ -1,0 +1,28 @@
+#!/bin/bash
+# PID 1 child of the signal container (isolation=containers): keeps signal-cli's
+# HTTP daemon running for the linked account, and waits quietly until there is one.
+# Runs as uid 1001; /data/signal-cli (the only writable data) is its own mount.
+set -uo pipefail
+export HS_SIGNAL_DATA="${HS_SIGNAL_DATA:-/data/signal-cli}"
+child=
+trap '[ -n "$child" ] && kill -TERM "$child" 2>/dev/null; wait "$child" 2>/dev/null; exit 0' TERM INT
+
+while :; do
+  acct="$(/opt/hermes-signal/bin/signal-container-account)"
+  if [ -z "$acct" ]; then
+    echo "signal: no account linked yet. From the sandbox admin shell run: hermes-signal link +15551234567"
+    sleep 10 & wait $!
+    continue
+  fi
+  echo "signal: starting daemon for the account ending ${acct: -4} on 0.0.0.0:8080 (container network only)"
+  /opt/hermes-signal/bin/signal-cli-run -a "$acct" daemon \
+    --http 0.0.0.0:8080 \
+    --receive-mode on-start \
+    --no-receive-stdout \
+    --ignore-stories &
+  child=$!
+  wait "$child"; rc=$?
+  child=
+  echo "signal: daemon exited ($rc); restarting in 5s"
+  sleep 5
+done

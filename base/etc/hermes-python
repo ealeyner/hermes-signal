@@ -6,6 +6,16 @@
 # (/opt/hermes-agent/app/.venv/bin/python) before anything else. Hermes here
 # lives in the ~/.hermes volume and its environment directory changes with every
 # `hermes update`, so resolve the newest one at run time.
+# isolation=containers: the sandbox (admin plane) must not execute anything from
+# the volume the agent can write, so run this inside the hermes container instead.
+if [ "${HERMES_SIGNAL_ROLE:-sandbox}" = sandbox ] \
+   && [ "$(cat /etc/hermes-signal/isolation 2>/dev/null)" = containers ] \
+   && docker inspect hs-hermes >/dev/null 2>&1; then
+  envargs=""
+  for v in $(env | sed -n 's/^\(DOCKER_MANAGED_[A-Za-z0-9_]*\)=.*/\1/p'); do envargs="$envargs -e $v"; done
+  # shellcheck disable=SC2086
+  exec docker exec -i $envargs hs-hermes /opt/hermes-agent/app/.venv/bin/python "$@"
+fi
 home="${HERMES_HOME:-$HOME/.hermes}"
 py="$(ls -tdL "$home"/installs/*/environments/*/venv/bin/python3 2>/dev/null | head -n 1)"
 [ -n "$py" ] || { echo "hermes-python: no Hermes environment under $home/installs yet" >&2; exit 1; }

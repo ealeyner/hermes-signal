@@ -2,11 +2,30 @@
 # shellcheck shell=bash
 
 HERMES_HOME="${HERMES_HOME:-/home/agent/.hermes}"
-SIGNAL_CLI_CONFIG="${SIGNAL_CLI_CONFIG:-$HERMES_HOME/signal-cli}"
+HS_SIGNAL_DATA="${HS_SIGNAL_DATA:-$HERMES_HOME/signal-cli}"
 HERMES_ENV_FILE="$HERMES_HOME/.env"
 # Debian supervisor imports pkg_resources and warns on every invocation.
 export PYTHONWARNINGS="${PYTHONWARNINGS:+$PYTHONWARNINGS,}ignore::UserWarning"
 SUPERVISOR_CONF=/etc/hermes-signal/supervisord.conf
+
+# Who is running this script:
+#   sandbox          the sandbox itself (the admin plane; `sbx exec`, kit hooks, the session launcher)
+#   hermes-container the agent's container (isolation=containers)
+#   signal-container the signal-cli container (isolation=containers)
+HS_ROLE="${HERMES_SIGNAL_ROLE:-sandbox}"
+[ "$HS_ROLE" = hermes-container ] && SUPERVISOR_CONF=/etc/hermes-signal/supervisord-hermes.conf
+# Written by the kit's install hook from the `isolation` arg: none | containers.
+isolation() {
+  if [ "$HS_ROLE" != sandbox ]; then echo containers; return; fi
+  cat /etc/hermes-signal/isolation 2>/dev/null || echo none
+}
+in_containers() { [ "$(isolation)" = containers ]; }
+# Where hermes-cred-resolve writes its env fix-ups. In container mode this is
+# container-local: the admin plane must never source files from the volume the
+# agent can write.
+HS_CRED_ENV="${HS_CRED_ENV:-$HERMES_HOME/credential-auth.env}"
+HS_SIGNAL_CTR=hs-signal
+HS_HERMES_CTR=hs-hermes
 # Stable path inside the volume, written by Hermes's installer and kept by
 # `hermes update`. ~/.local/bin/hermes is a two-line wrapper around it.
 HERMES_REAL_BIN="$HERMES_HOME/hermes-agent/.hermes/bin/hermes"
@@ -36,7 +55,7 @@ env_set() {
 
 # True when signal-cli has local data for ACCOUNT.
 signal_linked() {
-  local acct="$1" f="$SIGNAL_CLI_CONFIG/data/accounts.json"
+  local acct="$1" f="$HS_SIGNAL_DATA/data/accounts.json"
   [ -f "$f" ] && grep -qF "\"$acct\"" "$f"
 }
 

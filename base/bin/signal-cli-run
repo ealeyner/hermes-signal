@@ -8,7 +8,7 @@
 set -euo pipefail
 
 HERMES_HOME="${HERMES_HOME:-/home/agent/.hermes}"
-SIGNAL_CLI_CONFIG="${SIGNAL_CLI_CONFIG:-$HERMES_HOME/signal-cli}"
+HS_SIGNAL_DATA="${HS_SIGNAL_DATA:-$HERMES_HOME/signal-cli}"
 
 if [ -x "$HERMES_HOME/opt/signal-cli/current/bin/signal-cli" ]; then
   SIGNAL_CLI="$HERMES_HOME/opt/signal-cli/current/bin/signal-cli"
@@ -29,6 +29,6 @@ if [ -n "$proxy" ] && [[ "${JAVA_TOOL_OPTIONS:-}" != *https.proxyHost* ]]; then
   export JAVA_TOOL_OPTIONS="${JAVA_TOOL_OPTIONS:-} -Dhttp.proxyHost=$host -Dhttp.proxyPort=$port -Dhttps.proxyHost=$host -Dhttps.proxyPort=$port -Dhttp.nonProxyHosts=localhost|127.*|[::1]"
 fi
 
-mkdir -p "$SIGNAL_CLI_CONFIG"
-chmod 700 "$SIGNAL_CLI_CONFIG"
-exec "$SIGNAL_CLI" --config "$SIGNAL_CLI_CONFIG" "$@"
+mkdir -p "$HS_SIGNAL_DATA"
+chmod 700 "$HS_SIGNAL_DATA"
+exec "$SIGNAL_CLI" --config "$HS_SIGNAL_DATA" "$@"

@@ -20,8 +20,8 @@ set -uo pipefail
 . /opt/hermes-signal/bin/hermes-signal-lib
 export HOME="${HOME:-/home/agent}"
 
-out="$HERMES_HOME/credential-auth.env"
-mkdir -p "$HERMES_HOME"
+out="$HS_CRED_ENV"
+mkdir -p "$(dirname "$out")" "$HERMES_HOME"
 tmp="$(mktemp "$out.XXXX")"
 OAUTH_SENTINEL=sk-ant-oat01-proxy-managed   # matches the kit's oauth.sentinels
 

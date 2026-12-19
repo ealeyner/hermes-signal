@@ -1,0 +1,13 @@
+#!/bin/bash
+# PID 1 child of the hermes container (isolation=containers), uid 1000, read-only
+# rootfs. Everything it writes goes to the volume, the workspace or /tmp.
+set -uo pipefail
+. /opt/hermes-signal/bin/hermes-signal-lib
+export HOME="${HOME:-/home/agent}"
+
+mkdir -p "$HERMES_HOME/logs/supervisor"
+# First start: copy the Hermes seed baked into the image into the volume.
+hermes_installed || /opt/hermes-signal/bin/hermes-bootstrap || echo "hermes-container-entry: bootstrap failed (see $HERMES_HOME/logs/kit-bootstrap.log)"
+/opt/hermes-signal/bin/hermes-cred-resolve || echo "hermes-container-entry: credential resolve failed (continuing)"
+/opt/hermes-signal/bin/hermes-skills-sync || true
+exec supervisord -n -c "$SUPERVISOR_CONF"

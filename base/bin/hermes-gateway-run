@@ -17,11 +17,12 @@ fi
 # Same credential fix-ups as interactive shells (see hermes-cred-resolve).
 # Without this the gateway can see proxy sentinels for providers that aren't
 # actually bound and route every model call to the wrong place.
-[ -f "$HERMES_HOME/credential-auth.env" ] && . "$HERMES_HOME/credential-auth.env"
+[ -f "$HS_CRED_ENV" ] && . "$HS_CRED_ENV"
 
 export SIGNAL_HTTP_URL="${SIGNAL_HTTP_URL:-http://127.0.0.1:8080}"
 # Loopback must never go through the egress proxy.
-export NO_PROXY="${NO_PROXY:+$NO_PROXY,}127.0.0.1,localhost"
+sig_host="${SIGNAL_HTTP_URL#*://}"; sig_host="${sig_host%%[:/]*}"
+export NO_PROXY="${NO_PROXY:+$NO_PROXY,}127.0.0.1,localhost,${sig_host}"
 export no_proxy="$NO_PROXY"
 
 exec "$HERMES_REAL_BIN" gateway run --external-supervisor --replace

@@ -10,6 +10,9 @@
 set -uo pipefail
 . /opt/hermes-signal/bin/hermes-signal-lib
 export HOME="${HOME:-/home/agent}"
+# Container mode: the admin plane never runs Hermes code from the volume; the
+# hermes container does this itself at start (hermes-container-entry).
+[ "$HS_ROLE" = sandbox ] && in_containers && exit 0
 
 repo="${1:-${HERMES_KIT_SKILLS_REPO:-}}"
 ref="${2:-${HERMES_KIT_SKILLS_REF:-}}"

@@ -34,10 +34,17 @@ USER root
 
 # Java 25 is required by signal-cli >= 0.14.0 (Hermes's docs still say 17+;
 # that's stale). libatomic1 is needed by the Node runtime Hermes's package
-# manager downloads. qrencode renders the device-link QR in the terminal.
+# manager downloads. qrencode renders the device-link QR in the terminal. The
+# lib*/fonts packages are the shared libraries Hermes's Chromium needs: its
+# installer fetches the browser but, running as a normal user, can't apt-install
+# them, and without them every browser tool fails to start.
 RUN apt-get update \
  && apt-get install -y --no-install-recommends -o DPkg::Lock::Timeout=120 \
       openjdk-25-jre-headless supervisor qrencode libatomic1 ca-certificates \
+      libnss3 libnspr4 libatk1.0-0t64 libatk-bridge2.0-0t64 libatspi2.0-0t64 libcups2t64 \
+      libdrm2 libxkbcommon0 libxcomposite1 libxdamage1 libxfixes3 libxrandr2 libgbm1 \
+      libasound2t64 libpango-1.0-0 libcairo2 libglib2.0-0t64 libx11-6 libxext6 libxcb1 \
+      libdbus-1-3 libfontconfig1 fonts-liberation \
  && rm -rf /var/lib/apt/lists/*
 
 # signal-cli (JVM build), checksum-pinned. Trim natives for other platforms
@@ -84,9 +91,10 @@ RUN /opt/signal-cli/bin/signal-cli --version \
  && rm -rf /tmp/* /tmp/.[!.]* \
  && chmod 1777 /tmp
 
-# Kit scripts and supervisord config.
-COPY --chmod=0755 bin/ /opt/hermes-signal/bin/
-COPY etc/supervisord.conf /etc/hermes-signal/supervisord.conf
+# Kit scripts and supervisord config. The two scripts the Hermes seed step runs
+# go first so editing any other script doesn't rebuild the (slow) seed layer.
+COPY --chmod=0755 bin/hermes-bootstrap bin/hermes-signal-lib /opt/hermes-signal/bin/
+COPY etc/supervisord.conf etc/supervisord-hermes.conf /etc/hermes-signal/
 COPY etc/profile.sh /etc/hermes-signal/profile.sh
 # Where docker/inference's Hermes adapter looks for Hermes's Python (see the file).
 COPY --chmod=0755 etc/hermes-python /opt/hermes-agent/app/.venv/bin/python
@@ -99,7 +107,7 @@ RUN set -eux; \
     grep -qF /etc/hermes-signal/profile.sh /etc/sandbox-persistent.sh \
       || printf '. /etc/hermes-signal/profile.sh\n' >> /etc/sandbox-persistent.sh; \
     printf '. /etc/hermes-signal/profile.sh\n' > /etc/profile.d/hermes-signal.sh; \
-    mkdir -p /home/agent/.hermes /home/agent/workspace; \
+    mkdir -p /home/agent/.hermes /home/agent/workspace /home/agent/.cache /home/agent/.config; \
     chown -R agent:agent /home/agent
 
 # Python from uv (Hermes's runtime) and Java don't read the system store the
@@ -131,6 +139,9 @@ RUN set -eux; \
     mv /home/agent/.hermes /opt/hermes-seed; \
     install -d -o agent -g agent -m 0700 /home/agent/.hermes; \
     chmod 1777 /tmp
+
+# The rest of the kit scripts (after the seed so they can change freely).
+COPY --chmod=0755 bin/ /opt/hermes-signal/bin/
 
 USER agent
 WORKDIR /home/agent/workspace

@@ -12,7 +12,7 @@ if [ -z "$account" ]; then
   exit 0
 fi
 if ! signal_linked "$account"; then
-  echo "signal-daemon: $account is not linked in $SIGNAL_CLI_CONFIG; run 'hermes-signal link $account'. Parking."
+  echo "signal-daemon: $account is not linked in $HS_SIGNAL_DATA; run 'hermes-signal link $account'. Parking."
   exit 0
 fi
 

@@ -7,7 +7,15 @@
 #  * otherwise execs the real, self-updating Hermes in the ~/.hermes volume
 set -uo pipefail
 . /opt/hermes-signal/bin/hermes-signal-lib
-[ -f "$HERMES_HOME/credential-auth.env" ] && . "$HERMES_HOME/credential-auth.env"
+
+# isolation=containers: Hermes runs in its own locked-down container. This is
+# the admin plane, which never executes anything from the agent's volume; it
+# just attaches the session to the container.
+if [ "$HS_ROLE" = sandbox ] && in_containers; then
+  exec /opt/hermes-signal/bin/hermes-containers run-hermes "$@"
+fi
+
+[ -f "$HS_CRED_ENV" ] && . "$HS_CRED_ENV"
 
 if ! hermes_installed; then
   echo "Hermes isn't installed in $HERMES_HOME yet."

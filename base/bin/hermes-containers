@@ -1,0 +1,303 @@
+#!/bin/bash
+# Admin plane for isolation=containers.
+#
+# The sandbox itself becomes a thin launcher that owns the Docker socket. The
+# agent never runs here. It runs in two hardened containers started from this
+# same image:
+#
+#   hs-signal   signal-cli. Owns the Signal identity keys (bind-mounted
+#               directory only it can read). Serves the JSON-RPC/HTTP API to
+#               the hermes container only.
+#   hs-hermes   Hermes (gateway, auto-update, your TUI sessions). No Docker
+#               socket, no sudo, no capabilities, no signal-cli data.
+#
+# Both sit on one bridge network whose only way out is the sandbox's egress
+# proxy (host firewall rules below), so the sandbox network policy and the
+# credential proxy apply to them. Hardening: read-only root filesystem, all
+# capabilities dropped, no-new-privileges, pids limits, non-root users.
+#
+# Rule for everything in this file and every hook in container mode: never
+# execute anything that lives in the volume the agent can write ($HERMES_HOME,
+# the workspace). Anything that must run Hermes code does it via `docker exec`.
+#
+#   hermes-containers up            (re)create and start both containers (every boot)
+#   hermes-containers ensure        start them if they are not running
+#   hermes-containers run-hermes …  attach a session to Hermes (the `hermes` shim calls this)
+#   hermes-containers status | logs [signal|hermes] | restart [signal|hermes|all]
+#   hermes-containers shell [signal|hermes]   shell in a container
+#   hermes-containers down | check | upgrade [image-ref]
+set -uo pipefail
+. /opt/hermes-signal/bin/hermes-signal-lib
+export HOME="${HOME:-/home/agent}"
+
+die() { echo "hermes-containers: $*" >&2; exit 1; }
+[ "$HS_ROLE" = sandbox ] || die "run this from the sandbox admin shell (sbx exec), not from inside a container"
+
+NET=hs-net
+SUBNET=172.30.0.0/24
+SIGNAL_DIR=/var/lib/hermes-signal/signal-cli
+WORKSPACE="${WORKSPACE_DIR:-/home/agent/workspace}"
+IMAGE_FILE=/etc/hermes-signal/image
+CA=/etc/ssl/certs/ca-certificates.crt
+
+as_root() { if [ "$(id -u)" = 0 ]; then "$@"; else sudo -n "$@"; fi; }
+image() { [ -n "${HERMES_SIGNAL_IMAGE:-}" ] && { echo "$HERMES_SIGNAL_IMAGE"; return; }; cat "$IMAGE_FILE" 2>/dev/null; }
+exists() { docker inspect "$1" >/dev/null 2>&1; }
+running() { [ "$(docker inspect -f '{{.State.Running}}' "$1" 2>/dev/null)" = true ]; }
+say() { echo "hermes-containers: $*" >&2; }
+
+wait_engine() {
+  local i
+  for i in $(seq 1 90); do docker info >/dev/null 2>&1 && return 0; sleep 2; done
+  die "the Docker engine did not answer within 3 minutes"
+}
+
+gateway_ip() { ip -4 route show default 2>/dev/null | awk '{print $3; exit}'; }
+proxy_port() {
+  local p="${HTTPS_PROXY:-${https_proxy:-}}"
+  p="${p##*:}"; p="${p%%/*}"
+  [[ "$p" =~ ^[0-9]+$ ]] && echo "$p" || echo 3128
+}
+
+# The containers may talk to each other and to the sandbox egress proxy, and to
+# nothing else: not the internet directly, not the sandbox's own services.
+apply_firewall() {
+  local gw port; gw="$(gateway_ip)"; port="$(proxy_port)"
+  [ -n "$gw" ] || die "cannot determine the sandbox gateway; refusing to start without egress rules"
+  as_root sh -ec "
+    iptables -N HS-FWD 2>/dev/null || true
+    iptables -F HS-FWD
+    iptables -A HS-FWD -m conntrack --ctstate ESTABLISHED,RELATED -j RETURN
+    iptables -A HS-FWD -d $SUBNET -j RETURN
+    iptables -A HS-FWD -d $gw -p tcp --dport $port -j RETURN
+    iptables -A HS-FWD -j DROP
+    iptables -C DOCKER-USER -s $SUBNET -j HS-FWD 2>/dev/null || iptables -I DOCKER-USER 1 -s $SUBNET -j HS-FWD
+    iptables -N HS-IN 2>/dev/null || true
+    iptables -F HS-IN
+    iptables -A HS-IN -m conntrack --ctstate ESTABLISHED,RELATED -j RETURN
+    iptables -A HS-IN -j DROP
+    iptables -C INPUT -s $SUBNET -j HS-IN 2>/dev/null || iptables -I INPUT 1 -s $SUBNET -j HS-IN
+  " || die "could not install the egress firewall rules; refusing to start without them"
+}
+
+ensure_network() {
+  docker network inspect "$NET" >/dev/null 2>&1 || docker network create --subnet "$SUBNET" "$NET" >/dev/null
+}
+
+# -e flags for variables that are set in this process.
+pass_env() { local v; for v in "$@"; do [ -n "${!v+x}" ] && printf -- '-e\n%s\n' "$v"; done; }
+
+common_flags() {
+  local gw; gw="$(gateway_ip)"
+  printf '%s\n' \
+    --init --restart unless-stopped \
+    --network "$NET" --add-host "gateway.docker.internal:$gw" \
+    --cap-drop ALL --security-opt no-new-privileges \
+    --log-driver local --log-opt max-size=10m --log-opt max-file=3 \
+    --read-only \
+    -v "$CA:$CA:ro" \
+    -e "SSL_CERT_FILE=$CA" -e "REQUESTS_CA_BUNDLE=$CA" -e "CURL_CA_BUNDLE=$CA" -e "NODE_EXTRA_CA_CERTS=$CA"
+  pass_env HTTPS_PROXY HTTP_PROXY https_proxy http_proxy NODE_USE_ENV_PROXY JAVA_TOOL_OPTIONS
+  # Names the proxy must not be used for: the other container and the gateway.
+  printf -- '-e\nNO_PROXY=%s\n-e\nno_proxy=%s\n' \
+    "${NO_PROXY:-localhost,127.0.0.1}${NO_PROXY:+,}signal,hermes,gateway.docker.internal" \
+    "${NO_PROXY:-localhost,127.0.0.1}${NO_PROXY:+,}signal,hermes,gateway.docker.internal"
+}
+
+create_signal() {
+  local img="$1" flags=(); mapfile -t flags < <(common_flags)
+  docker create --name "$HS_SIGNAL_CTR" "${flags[@]}" \
+    --hostname signal --network-alias signal \
+    --user 1001:1001 --memory 1g --pids-limit 256 \
+    --tmpfs /tmp:rw,exec,nosuid,size=256m \
+    -e HERMES_SIGNAL_ROLE=signal-container -e HOME=/tmp -e HS_SIGNAL_DATA=/data/signal-cli \
+    -v "$SIGNAL_DIR:/data/signal-cli" \
+    --entrypoint /opt/hermes-signal/bin/signal-container-entry \
+    "$img" >/dev/null
+}
+
+create_hermes() {
+  local img="$1" flags=() extra=() v; mapfile -t flags < <(common_flags)
+  [ -d "$WORKSPACE" ] && extra+=(-v "$WORKSPACE:$WORKSPACE" -w "$WORKSPACE")
+  [ -d "$HOME/.claude" ] && extra+=(-v "$HOME/.claude:$HOME/.claude:ro")
+  [ -d /usr/share/docker-managed ] && extra+=(-v /usr/share/docker-managed:/usr/share/docker-managed:ro)
+  [ -f "$HOME/AGENTS.md" ] && extra+=(-v "$HOME/AGENTS.md:$HOME/AGENTS.md:ro")
+  mapfile -t -O "${#extra[@]}" extra < <(pass_env \
+    HERMES_KIT_PROVIDER HERMES_KIT_MODEL HERMES_KIT_AUTOUPDATE HERMES_KIT_SKILLS_REPO HERMES_KIT_SKILLS_REF \
+    SBX_CRED_ANTHROPIC_MODE SBX_CRED_OPENAI_MODE SBX_CRED_OPENROUTER_MODE SBX_AGENT \
+    ANTHROPIC_API_KEY OPENAI_API_KEY OPENROUTER_API_KEY)
+  docker create --name "$HS_HERMES_CTR" "${flags[@]}" \
+    --hostname hermes --network-alias hermes \
+    --user 1000:1000 --pids-limit 2048 --shm-size 512m \
+    -e AGENT_BROWSER_ARGS=--no-sandbox,--disable-dev-shm-usage \
+    --tmpfs /tmp:rw,exec,nosuid,size=1g \
+    -e HERMES_SIGNAL_ROLE=hermes-container -e HOME="$HOME" -e HERMES_HOME="$HERMES_HOME" \
+    -e HS_CRED_ENV=/tmp/credential-auth.env -e SIGNAL_HTTP_URL=http://signal:8080 \
+    -v "$HERMES_HOME:$HERMES_HOME" \
+    -v hs-cache:"$HOME/.cache" -v hs-local:"$HOME/.local" -v hs-config:"$HOME/.config" \
+    "${extra[@]}" \
+    --entrypoint /opt/hermes-signal/bin/hermes-container-entry \
+    "$img" >/dev/null
+}
+
+wait_hermes_ready() {
+  local i
+  for i in $(seq 1 60); do
+    docker exec "$HS_HERMES_CTR" supervisorctl -c /etc/hermes-signal/supervisord-hermes.conf pid >/dev/null 2>&1 && return 0
+    running "$HS_HERMES_CTR" || break
+    sleep 2
+  done
+  say "warning: Hermes' supervisor did not come up; see: docker logs $HS_HERMES_CTR"
+  return 1
+}
+
+# The startup hook and an attaching session can both want the containers at once
+# (first start pulls the image for a minute or two); serialize them.
+lock() {
+  exec 9>/tmp/hermes-containers.lock
+  if ! flock -n 9; then
+    echo "hermes-containers: the containers are being started by another process; waiting ..." >&2
+    flock 9
+  fi
+}
+unlock() { exec 9>&-; }
+
+cmd_up() {
+  local img; img="$(image)"
+  [ -n "$img" ] || die "no image reference (expected $IMAGE_FILE, written when the kit was built)"
+  wait_engine
+  if ! docker image inspect "$img" >/dev/null 2>&1; then
+    say "pulling $img (first start only) ..."
+    docker pull -q "$img" >/dev/null || die "could not pull $img. A locally built image can't be used here: the sandbox's Docker engine only sees registries. Rebuild the kit against a published base."
+  fi
+  ensure_network
+  apply_firewall
+  as_root install -d -m 0755 /var/lib/hermes-signal
+  as_root install -d -o 1001 -g 1001 -m 0700 "$SIGNAL_DIR"
+  as_root chown 1001:1001 "$SIGNAL_DIR"
+  as_root chmod 0700 "$SIGNAL_DIR"
+  mkdir -p "$HERMES_HOME/logs"
+  docker rm -f "$HS_HERMES_CTR" "$HS_SIGNAL_CTR" >/dev/null 2>&1 || true
+  create_signal "$img" || die "could not create the signal container"
+  create_hermes "$img" || die "could not create the hermes container"
+  docker start "$HS_SIGNAL_CTR" >/dev/null || die "could not start the signal container"
+  docker start "$HS_HERMES_CTR" >/dev/null || die "could not start the hermes container"
+  # The engine's store is small; drop images nothing uses any more (old kit versions).
+  docker image prune -af >/dev/null 2>&1 || true
+  wait_hermes_ready && echo "containers up: $HS_SIGNAL_CTR, $HS_HERMES_CTR ($img)"
+}
+
+cmd_ensure() {
+  [ -n "${HS_LOCKED:-}" ] || { lock; HS_LOCKED=1; }
+  exists "$HS_HERMES_CTR" && exists "$HS_SIGNAL_CTR" || { cmd_up; return; }
+  wait_engine
+  running "$HS_SIGNAL_CTR" || docker start "$HS_SIGNAL_CTR" >/dev/null
+  running "$HS_HERMES_CTR" || docker start "$HS_HERMES_CTR" >/dev/null
+  wait_hermes_ready || true
+}
+
+cmd_run_hermes() {
+  cmd_ensure >&2
+  unlock
+  local tty=() cwd="$PWD" e envs=()
+  if [ -t 0 ] && [ -t 1 ]; then tty=(-it); elif [ ! -t 0 ]; then tty=(-i); fi
+  case "$cwd" in "$WORKSPACE"|"$WORKSPACE"/*|"$HERMES_HOME"|"$HERMES_HOME"/*|"$HOME"|"$HOME"/*) ;; *) cwd="$HOME" ;; esac
+  [ -d "$cwd" ] || cwd="$HOME"
+  for e in TERM COLORTERM LANG LC_ALL; do [ -n "${!e:-}" ] && envs+=(-e "$e"); done
+  exec docker exec "${tty[@]}" -w "$cwd" "${envs[@]}" "$HS_HERMES_CTR" /opt/hermes-signal/bin/hermes "$@"
+}
+
+cmd_status() {
+  docker ps -a --filter "name=^hs-" --format 'table {{.Names}}\t{{.Status}}\t{{.Image}}' 2>/dev/null
+  echo
+  if exists "$HS_HERMES_CTR" && running "$HS_HERMES_CTR"; then
+    docker exec "$HS_HERMES_CTR" supervisorctl -c /etc/hermes-signal/supervisord-hermes.conf status 2>/dev/null
+  else
+    echo "hermes container is not running (hermes-containers up)"
+  fi
+  return 0
+}
+
+cmd_down() { docker rm -f "$HS_HERMES_CTR" "$HS_SIGNAL_CTR" >/dev/null 2>&1 || true; echo "containers removed (state lives in the volumes)"; }
+
+cmd_restart() {
+  case "${1:-all}" in
+    signal) docker restart "$HS_SIGNAL_CTR" >/dev/null ;;
+    hermes) docker restart "$HS_HERMES_CTR" >/dev/null ;;
+    all)    docker restart "$HS_SIGNAL_CTR" "$HS_HERMES_CTR" >/dev/null ;;
+    *) die "restart: signal|hermes|all" ;;
+  esac
+}
+
+cmd_logs() {
+  case "${1:-hermes}" in
+    signal) exec docker logs --tail 100 -f "$HS_SIGNAL_CTR" ;;
+    hermes) exec docker logs --tail 100 -f "$HS_HERMES_CTR" ;;
+    *) die "logs: signal|hermes" ;;
+  esac
+}
+
+cmd_shell() {
+  case "${1:-hermes}" in
+    signal) exec docker exec -it "$HS_SIGNAL_CTR" bash ;;
+    hermes) exec docker exec -it "$HS_HERMES_CTR" bash ;;
+    *) die "shell: signal|hermes" ;;
+  esac
+}
+
+# Prove the lockdown from the inside.
+cmd_check() {
+  local rc=0 c
+  chk() { if "${@:2}" >/dev/null 2>&1; then printf '  ok    %s\n' "$1"; else printf '  FAIL  %s\n' "$1"; rc=1; fi; }
+  not() { ! "$@"; }
+  for c in "$HS_SIGNAL_CTR" "$HS_HERMES_CTR"; do
+    chk "$c running" running "$c"
+    chk "$c has no capabilities" test "$(docker inspect -f '{{len .HostConfig.CapAdd}}{{.HostConfig.CapDrop}}' "$c")" = "0[ALL]"
+    chk "$c rootfs read-only" test "$(docker inspect -f '{{.HostConfig.ReadonlyRootfs}}' "$c")" = true
+    chk "$c not privileged" test "$(docker inspect -f '{{.HostConfig.Privileged}}' "$c")" = false
+    chk "$c has no docker socket" not docker exec "$c" test -S /var/run/docker.sock
+    chk "$c runs as non-root" not test "$(docker exec "$c" id -u)" = 0
+  done
+  chk "hermes cannot read the Signal data" not docker exec "$HS_HERMES_CTR" sh -c 'ls /data/signal-cli /var/lib/hermes-signal'
+  chk "hermes resolves the signal container" docker exec "$HS_HERMES_CTR" getent hosts signal
+  chk "direct internet from hermes is blocked" not docker exec "$HS_HERMES_CTR" curl -sS --noproxy '*' -m 6 -o /dev/null https://example.com
+  chk "direct internet from signal is blocked" not docker exec "$HS_SIGNAL_CTR" bash -c 'exec 3<>/dev/tcp/93.184.216.34/443' 
+  chk "egress through the sandbox proxy works" docker exec "$HS_HERMES_CTR" curl -sS -m 15 -o /dev/null https://api.github.com
+  return "$rc"
+}
+
+cmd_upgrade() {
+  local ref="${1:-}" cur old ns digest
+  cur="$(image)"
+  if [ -z "$ref" ]; then ns="${cur%%@*}"; ns="${ns%:*}"; ref="${ns}:latest"; fi
+  wait_engine
+  # The engine's store is small (~10 GB) and the image is ~6 GB uncompressed, so
+  # the old one has to go before the new one comes in. State lives in volumes.
+  old="$(docker image inspect -f '{{.Id}}' "$cur" 2>/dev/null)"
+  cmd_down >/dev/null
+  [ -n "$old" ] && docker rmi "$old" >/dev/null 2>&1
+  if ! docker pull -q "$ref" >/dev/null; then
+    say "could not pull $ref; restoring $cur"
+    docker pull -q "$cur" >/dev/null || true
+    HERMES_SIGNAL_IMAGE= cmd_up
+    die "upgrade failed"
+  fi
+  digest="$(docker image inspect -f '{{index .RepoDigests 0}}' "$ref" 2>/dev/null)"
+  printf '%s\n' "${digest:-$ref}" | as_root tee "$IMAGE_FILE" >/dev/null
+  echo "image is now ${digest:-$ref}"
+  HERMES_SIGNAL_IMAGE= cmd_up
+}
+
+case "${1:-status}" in
+  up)         lock; cmd_up ;;
+  ensure)     cmd_ensure ;;
+  run-hermes) shift; cmd_run_hermes "$@" ;;
+  status)     cmd_status ;;
+  down)       cmd_down ;;
+  restart)    shift; cmd_restart "$@" ;;
+  logs)       shift; cmd_logs "$@" ;;
+  shell)      shift; cmd_shell "$@" ;;
+  check)      cmd_check ;;
+  upgrade)    shift; lock; cmd_upgrade "$@" ;;
+  *) sed -n '2,/^set -uo/p' "$0" | sed 's/^# \{0,1\}//' | head -n 38; exit 2 ;;
+esac
