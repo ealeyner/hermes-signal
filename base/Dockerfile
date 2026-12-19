@@ -19,7 +19,7 @@
 # console requires a *public* base image, which dhi.io images are not.
 # Pin the digest you tested (`docker buildx imagetools inspect sbx/shell:latest`).
 ARG BASE_IMAGE=docker.io/sbx/shell:latest
-FROM ${BASE_IMAGE}
+FROM ${BASE_IMAGE} AS runtime
 
 ARG TARGETARCH
 ARG SIGNAL_CLI_VERSION=0.14.11
@@ -91,9 +91,8 @@ RUN /opt/signal-cli/bin/signal-cli --version \
  && rm -rf /tmp/* /tmp/.[!.]* \
  && chmod 1777 /tmp
 
-# Kit scripts and supervisord config. The two scripts the Hermes seed step runs
-# go first so editing any other script doesn't rebuild the (slow) seed layer.
-COPY --chmod=0755 bin/hermes-bootstrap bin/hermes-signal-lib /opt/hermes-signal/bin/
+# Kit scripts and supervisord config.
+COPY --chmod=0755 bin/ /opt/hermes-signal/bin/
 COPY etc/supervisord.conf etc/supervisord-hermes.conf /etc/hermes-signal/
 COPY etc/profile.sh /etc/hermes-signal/profile.sh
 # Where docker/inference's Hermes adapter looks for Hermes's Python (see the file).
@@ -122,6 +121,17 @@ ENV HERMES_HOME=/home/agent/.hermes \
     NODE_EXTRA_CA_CERTS=/etc/ssl/certs/ca-certificates.crt \
     BASH_ENV=/etc/sandbox-persistent.sh
 
+USER agent
+WORKDIR /home/agent/workspace
+ENTRYPOINT ["/opt/hermes-signal/bin/hermes"]
+CMD []
+
+# --target runtime: everything except the seed. This is what the two containers
+# of isolation=containers run from (the sandbox's Docker engine pulls it, and the
+# seed is already in the agent's volume by then), about half the size.
+# Default target (below): runtime + the Hermes seed, which is the kit's workload.
+FROM runtime AS seeded
+USER root
 # Hermes seed: the current stable release, installed exactly as a sandbox
 # would, then parked at /opt/hermes-seed. The ~/.hermes volume mounts over
 # /home/agent/.hermes, so the image can't ship Hermes there; hermes-bootstrap
@@ -140,10 +150,4 @@ RUN set -eux; \
     install -d -o agent -g agent -m 0700 /home/agent/.hermes; \
     chmod 1777 /tmp
 
-# The rest of the kit scripts (after the seed so they can change freely).
-COPY --chmod=0755 bin/ /opt/hermes-signal/bin/
-
 USER agent
-WORKDIR /home/agent/workspace
-ENTRYPOINT ["/opt/hermes-signal/bin/hermes"]
-CMD []

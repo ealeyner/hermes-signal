@@ -29,6 +29,10 @@ args:
     enum: ["true", "false"]
     description: Run `hermes update --yes` about every 12 hours inside the sandbox
     env: HERMES_KIT_AUTOUPDATE
+  runtime:
+    default: docker.io/mcavage/hermes-signal-base:runtime
+    description: Image the isolation=containers containers run from (the base without the Hermes seed). Must be public.
+    buildArg: RUNTIME_IMAGE
   isolation:
     default: none
     enum: [none, containers]
