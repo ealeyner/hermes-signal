@@ -26,6 +26,8 @@ in_containers() { [ "$(isolation)" = containers ]; }
 HS_CRED_ENV="${HS_CRED_ENV:-$HERMES_HOME/credential-auth.env}"
 HS_SIGNAL_CTR=hs-signal
 HS_HERMES_CTR=hs-hermes
+HS_BROWSER_CTR=hs-browser
+HS_BROWSER_IP=172.30.0.12
 # Stable path inside the volume, written by Hermes's installer and kept by
 # `hermes update`. ~/.local/bin/hermes is a two-line wrapper around it.
 HERMES_REAL_BIN="$HERMES_HOME/hermes-agent/.hermes/bin/hermes"

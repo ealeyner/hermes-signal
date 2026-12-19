@@ -93,7 +93,7 @@ RUN /opt/signal-cli/bin/signal-cli --version \
 
 # Kit scripts and supervisord config.
 COPY --chmod=0755 bin/ /opt/hermes-signal/bin/
-COPY etc/supervisord.conf etc/supervisord-hermes.conf /etc/hermes-signal/
+COPY etc/supervisord.conf etc/supervisord-hermes.conf etc/seccomp-chromium.json /etc/hermes-signal/
 COPY etc/profile.sh /etc/hermes-signal/profile.sh
 # Where docker/inference's Hermes adapter looks for Hermes's Python (see the file).
 COPY --chmod=0755 etc/hermes-python /opt/hermes-agent/app/.venv/bin/python

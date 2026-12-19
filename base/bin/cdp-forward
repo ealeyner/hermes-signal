@@ -1,0 +1,31 @@
+#!/usr/bin/env python3
+"""TCP forwarder: LISTEN_IP:PORT -> 127.0.0.1:PORT. Chromium's DevTools server only
+binds loopback (and checks the Host header is an IP), so the container exposes it
+through this, passing bytes through untouched."""
+import asyncio, sys
+
+listen_ip, listen_port, dst_ip, dst_port = sys.argv[1], int(sys.argv[2]), sys.argv[3], int(sys.argv[4])
+
+async def pipe(r, w):
+    try:
+        while data := await r.read(65536):
+            w.write(data); await w.drain()
+    except Exception:
+        pass
+    finally:
+        try: w.close()
+        except Exception: pass
+
+async def handle(cr, cw):
+    try:
+        ur, uw = await asyncio.open_connection(dst_ip, dst_port)
+    except Exception:
+        cw.close(); return
+    await asyncio.gather(pipe(cr, uw), pipe(ur, cw))
+
+async def main():
+    srv = await asyncio.start_server(handle, listen_ip, listen_port)
+    async with srv:
+        await srv.serve_forever()
+
+asyncio.run(main())
