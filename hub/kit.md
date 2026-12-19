@@ -69,6 +69,7 @@ Pass with `--kit-arg hermes-signal.<name>=<value>`.
 
 | Argument | Default | Meaning |
 |---|---|---|
+| `isolation` | `none` | `containers`: Hermes, signal-cli and Chromium in separate locked-down containers (see below) |
 | `autoUpdate` | `true` | Run `hermes update --yes` about every 12 hours (`false` to opt out) |
 | `channel` | `stable` | Hermes release channel for the first install (`stable` or `main`; `main` skips the baked-in copy) |
 | `browser` | `true` | Include Hermes's Chromium (`false` skips the baked-in copy and runs the upstream installer) |
@@ -89,6 +90,14 @@ A scheduled GitHub Action rebuilds twice a day (05:23 and 17:23 UTC) when Hermes
 ## Built on Docker Hardened Images
 
 The base layer is Docker's `sbx/shell` sandbox template, which is built on [Docker Hardened Images](https://www.docker.com/products/hardened-images/) (Debian 13): minimal, with a signed supply chain and near-zero known CVEs. DHI has been free and open source (Apache 2.0) since December 2025, so no subscription or `dhi.io` login is needed to use this kit. The hardening covers that base; Java, signal-cli and Hermes are added on top of it and get rebuilt on the newest base every 12 hours.
+
+## Isolation: separate, locked-down containers
+
+`--kit-arg hermes-signal.isolation=containers` runs Hermes, signal-cli and Chromium in **three containers** inside the sandbox, so the Signal identity keys never share a filesystem with the agent:
+
+- **signal**: owns the keys. **hermes**: the agent (no Docker socket, no root, no capabilities, read-only system files). **browser**: Chromium with its own sandbox on, a throwaway profile, none of Hermes's files.
+- Egress is firewalled to the sandbox proxy only, so the network policy and credential injection apply to all three. `hermes-signal doctor` proves the lockdown from the inside (26 checks).
+- It doesn't hide cookies from Hermes (its `browser_cdp` tool can read them), and a compromised agent can still use the Signal API while the sandbox runs. Details in the [README](https://github.com/mcavage/hermes-signal#isolation-hermes-and-signal-cli-in-separate-containers).
 
 ## What it can reach
 

@@ -91,6 +91,7 @@ Send the bot a message: use *Note to Self* if you linked your own account. You s
 | Test | How | Expect |
 |---|---|---|
 | Gateway self-restart | `hermes gateway restart` | new PID in `hermes-signal status`; Signal still answers |
+| Container isolation | create with `--kit-arg hermes-signal.isolation=containers`; first `hermes` waits for the image pull; then `hermes-signal doctor` | every line of the "Containers" block `ok`; `hermes-containers check` exits 0 |
 | Daily auto-update | `hermes-signal doctor` shows "auto-update (12 h): on, next attempt …"; to force it, `echo 0 > ~/.hermes/.kit-autoupdate-next && hermes-signal restart autoupdate`, then `hermes-signal logs autoupdate` | `hermes update --yes` runs after the 5-minute settle; gateway respawns if the code moved |
 | Update path | `hermes update` (or `hermes update --set-channel main` to force a change) | gateway log shows exit 75 → respawn on new version; `hermes --version` changed |
 | Container restart | `sbx stop hs-local && sbx run hs-local` | supervisord back, signal-cli RUNNING, still linked |

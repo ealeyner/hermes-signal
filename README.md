@@ -104,24 +104,30 @@ Direct egress can *work* for unauthenticated traffic: Signal, GitHub downloads, 
 
 ## Isolation: Hermes and signal-cli in separate containers
 
-`--kit-arg hermes-signal.isolation=containers` runs the agent and Signal in two hardened containers inside the sandbox instead of side by side in one filesystem. It's the setup to use when the agent can be prompt-injected (any agent with a terminal and a messaging channel can) and the Signal identity keys must not be within its reach.
+`--kit-arg hermes-signal.isolation=containers` runs the agent, Signal and the browser in three hardened containers inside the sandbox instead of side by side in one filesystem. It's the setup to use when the agent can be prompt-injected (any agent with a terminal and a messaging channel can) and the Signal identity keys must not be within its reach.
 
 ```
-┌ sandbox (microVM, Docker engine) ───────────────────────────────────────────────────┐
-│  admin plane: the kit's hooks, `sbx exec` shell, `hermes` launcher. Owns docker.sock │
-│                                                                                      │
-│   ┌ hs-hermes ─────────────────┐  http://signal:8080   ┌ hs-signal ──────────────┐  │
-│   │ Hermes gateway, TUI, cron, │ ────────────────────▶ │ signal-cli daemon       │  │
-│   │ auto-update. uid 1000.     │                       │ uid 1001. Owns the      │  │
-│   │ ~/.hermes + workspace only │                       │ identity keys (own      │  │
-│   └────────────────────────────┘                       │ volume, mode 0700)      │  │
-│        read-only rootfs · no capabilities · no-new-privileges · pids limits         │
-│        egress: ONLY the sandbox proxy (host firewall rules), so the sandbox         │
-│        network policy and credential injection apply to both                        │
-└──────────────────────────────────────────────────────────────────────────────────────┘
+┌ sandbox (microVM, Docker engine) ─────────────────────────────────────────────────────┐
+│  admin plane: the kit's hooks, `sbx exec` shell, `hermes` launcher. Owns docker.sock   │
+│                                                                                        │
+│  ┌ hs-hermes ────────────┐ http://signal:8080 ┌ hs-signal ─────────┐                   │
+│  │ Hermes gateway, TUI,  │ ─────────────────▶ │ signal-cli daemon  │                   │
+│  │ cron, auto-update     │                    │ uid 1001; owns the │                   │
+│  │ ~/.hermes + workspace │                    │ identity keys (own │                   │
+│  └───────────┬───────────┘                    │ volume, mode 0700) │                   │
+│              │ DevTools (CDP) :9222           └────────────────────┘                   │
+│  ┌ hs-browser ▼──────────┐                                                             │
+│  │ Chromium, its OWN     │   all three: read-only rootfs · no capabilities ·           │
+│  │ sandbox on, throwaway │   no-new-privileges · pids/memory limits · non-root         │
+│  │ profile, none of      │   egress: ONLY the sandbox proxy (host firewall rules), so  │
+│  │ Hermes's files        │   the sandbox network policy and credential injection apply │
+│  └───────────────────────┘                                                             │
+└────────────────────────────────────────────────────────────────────────────────────────┘
 ```
 
 **What it protects.** The keys can't be read, copied or kept by the agent: its container has no docker socket, no root, no capabilities, can't mount the signal volume, and can't reach anything but the proxy and `signal:8080`. Direct internet from either container is dropped by firewall rules on the sandbox (verified: `hermes-containers check`).
+
+**The browser.** Chromium is the part that renders hostile web pages, so it gets its own container: a browser exploit lands in a box with none of Hermes's files, and Chromium's own sandbox stays on (a seccomp profile based on Docker's default allows exactly the namespaces it needs, for that container only). Its profile lives in tmpfs and is thrown away on restart. Hermes drives it over DevTools (`BROWSER_CDP_URL`). **This does not hide cookies from Hermes**: Hermes's `browser_cdp` tool sends raw DevTools commands, cookies included, wherever the browser runs. The control for that is what the browser is logged into; leave `browser.user_data_dir` and `use_real_profile` unset and don't sign in to anything sensitive in the agent's browser.
 
 **What it doesn't.** A compromised agent can still use the signal-cli API (send, and receive new messages) while the sandbox runs, because the API has no authentication. The allowlist (`SIGNAL_ALLOWED_USERS`) lives in Hermes's own config, so the agent can edit it. And the container boundary is only as strong as the kernel and runc. Use a dedicated number regardless.
 
@@ -132,7 +138,7 @@ Direct egress can *work* for unauthenticated traffic: Signal, GitHub downloads, 
 ```bash
 hermes-signal link +15551234567   # QR; signal-cli runs in its container
 hermes-signal doctor              # includes `hermes-containers check`: the lockdown, proven from inside
-hermes-containers status | logs signal|hermes | shell signal|hermes | restart
+hermes-containers status | logs signal|hermes|browser | shell signal|hermes|browser | restart
 hermes-signal upgrade             # pull the newest published image and recreate (state lives in volumes)
 ```
 
@@ -141,7 +147,8 @@ hermes-signal upgrade             # pull the newest published image and recreate
 **Costs and limits.**
 - The image is pulled into the sandbox's own Docker engine (the first start takes a minute or two) and is about 6 GB there, the engine's store is about 10 GB, so there's room for one image at a time (`upgrade` removes the old one first).
 - The agent has no `sudo`/`apt` in its container; add tools in the image or the volume.
-- Chromium runs with `--no-sandbox` (set via `AGENT_BROWSER_ARGS`): the container is its sandbox, and Docker's default seccomp profile denies the user namespaces Chromium's own sandbox needs.
+- The hermes container also has `--no-sandbox` set for any Chromium it launches itself (a fallback if a Hermes tool ignores the remote browser); the browser container is the one to rely on.
+- Three containers on a 4 GB sandbox is snug; the browser is capped at 1.5 GB.
 - The containers are pulled by digest from Docker Hub (`registry-1.docker.io`, `auth.docker.io`, `production.cloudflare.docker.com`, `*.r2.cloudflarestorage.com` are in the kit's network policy), and anonymous pulls are rate-limited.
 - Relies on the sandbox's Docker engine, which comes from the base image's `start-docker` label. The kit spec calls that transitional; the long-term way is `dockerd@1`, which cloud lists as unverified.
 

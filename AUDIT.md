@@ -36,6 +36,17 @@ The kit conforms to the current v3 spec. `sbx kit validate ./kit` builds and val
 - The kit now also `provides` `hermes-agent`, the name the mixin's `integrates` list matches.
 - The seeded published image installs in a real sandbox in ~14 s (`Install Hermes into ~/.hermes`), versus ~5 min for the upstream installer.
 
+## Container isolation (`isolation=containers`), verified in real sandboxes
+
+Cloud sandbox created from the published kit, plus a local sandbox with the same scripts:
+
+- Three containers (hermes, signal, browser), each read-only, `cap_drop ALL`, no-new-privileges, non-root, no Docker socket; `hermes-containers check` runs 26 checks from inside and all pass.
+- Direct internet from the containers is dropped by host firewall rules (curl times out); egress through the sandbox proxy works (cloud proxy is a virtual IP, local is a named gateway; both handled).
+- A model call from the locked-down Hermes container through the credential proxy returned a reply. Chromium renders pages (in the browser container, with its own sandbox on: renderers have seccomp filters). `hermes-signal link` prints the QR from the signal container. `docker/inference` configures Hermes through the container.
+- Things found and fixed on the way: signal-cli reads an env var named `SIGNAL_CLI_CONFIG`; Docker tmpfs mounts are `noexec` by default (breaks libsignal's native library); Hermes's Chromium had no shared libraries in the image (browser tools never worked, in either mode); Docker creates missing bind sources as root; cloud creation has a startup deadline shorter than the first image pull, so the start runs in the background and the launcher waits.
+- Security rule enforced in code: the admin plane (hooks, launcher, `hermes-signal`) never executes anything from the volume the agent can write; once the hermes container has ever started (marker in the signal data directory, which the agent can't reach), even `docker/inference`'s adapter runs via `docker exec`.
+- Not covered: a compromised agent can still use the unauthenticated signal-cli API while the sandbox runs; the allowlist lives in Hermes's own config; container escape needs a kernel/runc bug, which is the actual boundary.
+
 ## Open: needs a real sandbox
 
 1. **A real sandbox on the published, seeded image.** The seed copy into a real `~/.hermes` volume is only tested in plain Docker so far.
