@@ -119,6 +119,10 @@ The Docker Hub overview pages are `hub/*.md`; `hub-readme.yml` pushes them whene
 
 See [AUDIT.md](AUDIT.md) for how this kit lines up with the current Docker Sandboxes spec.
 
+### What the sandbox holds
+
+Model API keys stay on the host (the proxy injects them). **The Signal linked-device credentials do not**: identity keys and session state live in `~/.hermes/signal-cli` inside the sandbox, mode 0700 but readable by the agent, which has a terminal. A prompt-injected agent could read that store, stream the daemon, or send messages as the linked account. Egress is limited by the network policy, but Signal, GitHub, PyPI and npm are allowed. So: use a dedicated number, keep `hermes-signal allow` tight, and know that Settings → Linked devices on the phone revokes the sandbox immediately.
+
 ## Build, publish, run
 
 The workflow above does this for you. By hand:
@@ -174,8 +178,8 @@ hermes-signal allow +15551234567,+15557654321   # who may talk to the bot
 hermes-signal doctor                  # end-to-end checks
 ```
 You have two options for the bot's number:
-- **Link your own account as a secondary device.** You then talk to the bot via *Note to Self*.
-- **Use a dedicated number.** This is better if other people will message it.
+- **Use a dedicated number (recommended).** The sandbox then only ever sees that number's messages.
+- **Link your own account as a secondary device.** You then talk to the bot via *Note to Self*. Convenient, but the sandbox becomes a full second device on your account: it receives your incoming messages from every conversation (the local signal-cli daemon streams them on `127.0.0.1:8080`) and can send as you. See "What the sandbox holds" below.
 
 If no allowlist is set, unknown senders get a pairing code (`hermes pairing approve signal CODE`).
 

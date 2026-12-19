@@ -50,7 +50,7 @@ hermes-signal allow +15551234567,+15557654321   # who may talk to the bot
 hermes-signal doctor                            # end-to-end health check
 ```
 
-Link your own number as a secondary device and talk to the bot through **Note to Self**, or use a dedicated number if other people will message it. Without an allowlist, unknown senders get a pairing code instead of an answer.
+Use a **dedicated number** if you can. Linking your own account (and talking to the bot through *Note to Self*) works, but then the sandbox is a full second device on your account: it receives your messages from every conversation and can send as you. See Security notes. Without an allowlist, unknown senders get a pairing code instead of an answer.
 
 ## What you get
 
@@ -97,7 +97,7 @@ Hermes install and update hosts (GitHub, PyPI, npm, Nous, and the package mirror
 ## Security notes
 
 - The agent has a terminal. **Always set an allowlist** (`hermes-signal allow`) or use DM pairing.
-- Signal account data lives in `~/.hermes/signal-cli` (mode 0700); message contents are never written to the logs.
+- **Model API keys stay on the host; the Signal linked-device credentials don't.** They live in `~/.hermes/signal-cli` inside the sandbox, readable by the agent. A prompt-injected agent could read them, stream your incoming messages from the local signal-cli daemon, or send as the linked account. Use a dedicated number, keep the allowlist tight, and revoke the sandbox any time from your phone (Settings → Linked devices). Message contents are never written to the logs.
 - Everything here is declared in the kit descriptor, so a change to what it can reach or use shows up in a diff.
 
 ## Links

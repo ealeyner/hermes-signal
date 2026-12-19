@@ -265,7 +265,7 @@ capabilities:
           Never start a second gateway with `hermes gateway run` or `nohup`.
         - Signal: link with `hermes-signal link +E164`; allowlist with
           `hermes-signal allow`. Account data is in `~/.hermes/signal-cli` — never
-          print or copy it.
+          print, copy, or stream the local signal-cli daemon for other purposes.
         - Provider credentials are proxy-managed placeholders. Don't print, replace or
           "fix" them; `hermes-cred-resolve` reconciles them at startup.
         - Persist environment exports in `/etc/sandbox-persistent.sh` (no shell
