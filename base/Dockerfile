@@ -3,10 +3,11 @@
 # hermes-signal base image
 # ------------------------
 # The heavy, slow-moving layer: DHI Debian 13 sandbox template + Java 25 +
-# signal-cli + supervisord + this kit's scripts. It deliberately does NOT
-# contain Hermes itself: Hermes is installed at sandbox creation into the
-# persistent ~/.hermes volume, owned by the agent user, so `hermes update`
-# works the way upstream intends (git checkout + PM environments).
+# signal-cli + supervisord + this kit's scripts + a Hermes seed. Hermes does
+# not run from the image: the seed (/opt/hermes-seed, see below) is copied into
+# the persistent ~/.hermes volume at sandbox creation, owned by the agent user,
+# so `hermes update` works the way upstream intends (git checkout + PM
+# environments).
 #
 # Why a separate base image: the web console limits a kit's own layers to
 # 64 MiB compressed. Java + signal-cli alone are ~300 MB. Large dependencies go
@@ -110,6 +111,24 @@ ENV HERMES_HOME=/home/agent/.hermes \
     CURL_CA_BUNDLE=/etc/ssl/certs/ca-certificates.crt \
     NODE_EXTRA_CA_CERTS=/etc/ssl/certs/ca-certificates.crt \
     BASH_ENV=/etc/sandbox-persistent.sh
+
+# Hermes seed: the current stable release, installed exactly as a sandbox
+# would, then parked at /opt/hermes-seed. The ~/.hermes volume mounts over
+# /home/agent/.hermes, so the image can't ship Hermes there; hermes-bootstrap
+# copies the seed into the (agent-owned) volume on first create, so a new
+# sandbox is ready in seconds and `hermes update` still owns the checkout.
+# Same RUN for install and move, or the install would stay in an earlier layer.
+# HERMES_RELEASE only busts the build cache when a new release ships (CI passes it).
+ARG HERMES_RELEASE=
+RUN set -eux; \
+    echo "seeding Hermes ${HERMES_RELEASE:-latest}"; \
+    runuser -u agent -- env HOME=/home/agent HERMES_KIT_CHANNEL=stable HERMES_KIT_BROWSER=true \
+      /opt/hermes-signal/bin/hermes-bootstrap; \
+    runuser -u agent -- /home/agent/.hermes/hermes-agent/.hermes/bin/hermes --version; \
+    rm -rf /home/agent/.hermes/logs /home/agent/.hermes/.kit-bootstrap.lock /tmp/* /tmp/.[!.]*; \
+    mv /home/agent/.hermes /opt/hermes-seed; \
+    install -d -o agent -g agent -m 0700 /home/agent/.hermes; \
+    chmod 1777 /tmp
 
 USER agent
 WORKDIR /home/agent/workspace

@@ -98,9 +98,9 @@ cmd_doctor() {
   check "gateway process has SSL_CERT_FILE (trusts the proxy CA)" "[ -n \"$gpid\" ] && tr '\\0' '\\n' < /proc/$gpid/environ | grep -qE '^SSL_CERT_FILE=.+'" "startup hook env dropped it; restart: hermes-services stop && hermes-services start"
   if sctl status hermes-autoupdate 2>/dev/null | grep -q RUNNING; then
     local nx; nx="$(cat "$HERMES_HOME/.kit-autoupdate-next" 2>/dev/null)"
-    [[ "$nx" =~ ^[0-9]+$ ]] && echo "        daily auto-update: on, next attempt $(date -u -d "@$nx" +%FT%TZ 2>/dev/null || echo "epoch $nx") (hermes-signal logs autoupdate)"
+    [[ "$nx" =~ ^[0-9]+$ ]] && echo "        auto-update (12 h): on, next attempt $(date -u -d "@$nx" +%FT%TZ 2>/dev/null || echo "epoch $nx") (hermes-signal logs autoupdate)"
   else
-    echo "        daily auto-update: off (kit arg autoUpdate=false)"
+    echo "        auto-update (12 h): off (kit arg autoUpdate=false)"
   fi
   check "TLS to github.com (update path, proxy CA trusted)" "curl -fsS -o /dev/null --max-time 10 https://api.github.com" "check SSL_CERT_FILE and the kit network policy"
   echo "Signal"

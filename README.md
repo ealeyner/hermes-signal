@@ -7,7 +7,7 @@ A Docker Sandboxes **v3 workload kit** that runs Nous Research's Hermes Agent wi
 
 ```
 hermes-signal/
-├── base/                        # normal Dockerfile → public base image (heavy, rebuilt rarely)
+├── base/                        # normal Dockerfile → public base image (heavy, rebuilt every 12 h by CI)
 │   ├── Dockerfile               # FROM sbx/shell (DHI Debian 13) + Java 25 + signal-cli + supervisord
 │   ├── bin/                     # kit scripts → /opt/hermes-signal/bin (first on PATH)
 │   │   ├── hermes               # entrypoint/shim: credential fix-ups, gateway cmds → supervisord
@@ -15,7 +15,7 @@ hermes-signal/
 │   │   ├── hermes-services      # start|stop|status supervisord (startup hook)
 │   │   ├── hermes-cred-resolve  # reconciles proxy credential placeholders with Hermes
 │   │   ├── hermes-gateway-run   # supervisord program: `hermes gateway run --external-supervisor`
-│   │   ├── hermes-autoupdate    # supervisord program: `hermes update --yes` once a day
+│   │   ├── hermes-autoupdate    # supervisord program: `hermes update --yes` every 12 hours
 │   │   ├── signal-daemon        # supervisord program: signal-cli HTTP daemon on 127.0.0.1:8080
 │   │   ├── signal-cli-run       # signal-cli with volume config dir + JVM proxy settings
 │   │   ├── hermes-signal        # link / allow / status / doctor / logs / restart / update-cli
@@ -46,7 +46,7 @@ I pulled `sbx/hermes-agent:latest` (Hermes 1.0.6) and read its descriptor:
 ```
  ┌───────────────────────────── base image (public, DHI) ───────────────┐
  │ sbx/shell: Debian 13 hardened, agent user, sudo, git, uv, python     │
- │ + openjdk-25-jre-headless + signal-cli + supervisor + qrencode       │  changes: rarely
+ │ + openjdk-25-jre-headless + signal-cli + supervisor + qrencode       │  changes: with releases
  │ + /opt/hermes-signal/bin/*                                           │  (signal-cli bumps)
  ├───────────────────────────── kit layer (<64 MiB) ────────────────────┤
  │ descriptor: volume, network policy, credentials, hooks, args         │  changes: config
@@ -57,7 +57,7 @@ I pulled `sbx/hermes-agent:latest` (Hermes 1.0.6) and read its descriptor:
 ```
 
 - **The base image is separate because the web console caps a kit's own layers at 64 MiB** compressed. Java and signal-cli alone are about 300 MB. Docker's advice is to put large dependencies in a public base image. The kit only adds the descriptor.
-- **Hermes isn't in the image.** A Hermes install is about 3 GB with Chromium, and more importantly Hermes expects to own its install. Its package manager builds versioned "generations" of Python environments, `hermes update` checks out release tags, and it rolls back on failure. If you fight that by baking it in, you get exactly the update problems you hit.
+- **Hermes lives on the volume, with a seed in the image.** A Hermes install is about 3 GB with Chromium, and Hermes expects to own its install: its package manager builds versioned "generations" of Python environments, `hermes update` checks out release tags, and it rolls back on failure. Baking it into a root-owned image path (the built-in kit's approach) breaks all of that. So CI installs the current stable release at build time and parks it at `/opt/hermes-seed`. `hermes-bootstrap` copies it into the agent-owned `~/.hermes` volume on first create (seconds instead of minutes, and a version CI has just tested), and from there Hermes updates itself. Non-default choices (`channel=main`, `browser=false`) skip the seed and run the upstream installer. The cost is a base image of roughly 3 GB.
 - **The base comes from `docker.io/sbx/shell`, not `dhi.io/sbx-templates:shell`.** Both are DHI-built, but the console requires a *public* base image. `dhi.io` images need a login, and I couldn't authenticate to it from this sandbox (more on that below). If you only ever run locally, you can switch `BASE_IMAGE`.
 
 ### 3. Process model without systemd
@@ -106,10 +106,10 @@ Two layers, because Hermes lives on the volume and everything else lives in the 
 
 | What | How | Cadence |
 |---|---|---|
-| **Hermes in a running sandbox** | supervisord runs `hermes-autoupdate`, which calls `hermes update --yes`. The gateway hands back with exit 75 and comes up on the new code. Opt out with `--kit-arg hermes-signal.autoUpdate=false`. | daily (first attempt a day after creation; retries every 6 h after a failure) |
-| **Published images on Docker Hub** | `.github/workflows/publish.yml` finds the latest Hermes release, rebuilds the base on the current `sbx/shell` digest, smoke-tests amd64 and arm64 (`scripts/smoke.sh`), then pushes the base and the kit. It skips when nothing changed. | daily at 05:23 UTC, on pushes to `main`, and on demand |
+| **Hermes in a running sandbox** | supervisord runs `hermes-autoupdate`, which calls `hermes update --yes`. The gateway hands back with exit 75 and comes up on the new code. Opt out with `--kit-arg hermes-signal.autoUpdate=false`. | every 12 h (first attempt 12 h after creation; retries every hour after a failure) |
+| **Published images on Docker Hub** | `.github/workflows/publish.yml` finds the latest Hermes release, rebuilds the base (with that release baked in as a seed) on the current `sbx/shell` digest, smoke-tests amd64 and arm64 (`scripts/smoke.sh`), then pushes the base and the kit. It skips when nothing changed. | every 12 h (05:23 and 17:23 UTC), on pushes to `main`, and on demand |
 
-The smoke test installs the newest Hermes the same way the kit does and checks that `gateway run --external-supervisor`, `update --yes` and `chat --oneshot` still exist. **A Hermes release that breaks the kit stops the publish** instead of reaching Hub. Published tags are `latest`, a `YYYYMMDD` date, the kit version, and `fp-<hash>` (the change-detection key). Hermes isn't baked into either image; new sandboxes install the current stable release at creation.
+The smoke test boots a sandbox-style first create from the freshly built image and checks that `gateway run --external-supervisor`, `update --yes` and `chat --oneshot` still exist. **A Hermes release that breaks the kit stops the publish** instead of reaching Hub. Published tags are `latest`, a `YYYYMMDD` date, the kit version, and `fp-<hash>` (the change-detection key). The base image carries the current stable Hermes as a seed that new sandboxes copy into their volume, so a new sandbox starts on the release CI just tested.
 
 To turn the publisher on, add `DOCKERHUB_USERNAME` and `DOCKERHUB_TOKEN` (read/write) as Actions secrets, and `DOCKERHUB_NAMESPACE` as a variable if the namespace isn't the username. Without them the workflow says so and does nothing. After the first push, make both Hub repos public (the web console needs that). GitHub pauses scheduled workflows after 60 days without repo activity.
 
@@ -159,7 +159,7 @@ If no allowlist is set, unknown senders get a pairing code (`hermes pairing appr
 ### Day 2
 | Task | Command |
 |---|---|
-| Update Hermes | automatic daily · or `hermes update` (gateway restarts itself) · `hermes update --check` |
+| Update Hermes | automatic every 12 h · or `hermes update` (gateway restarts itself) · `hermes update --check` |
 | Follow main | `hermes update --set-channel main` |
 | Service status / logs | `hermes-signal status` · `hermes-signal logs gateway\|signal\|bootstrap` |
 | Restart | `hermes gateway restart` · `hermes-signal restart signal` |

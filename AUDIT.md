@@ -32,14 +32,16 @@ The kit conforms to the current v3 spec. `sbx kit validate ./kit` builds and val
 
 ## Open: needs a real sandbox
 
-1. **`sbx run ./kit` end to end** (not run). Install-phase network allow-list completeness is only enforced in a real sandbox. Look for ✗ rows during create.
+1. **A real sandbox on the published, seeded image.** The seed copy into a real `~/.hermes` volume is only tested in plain Docker so far.
 2. **Startup hooks run alongside the agent locally**, so the TUI can start a moment before supervisord. The `hermes` shim handles the gateway subcommands; nothing else depends on the order.
-3. **Gateway has `HTTPS_PROXY` and `SSL_CERT_FILE`**: `hermes-signal doctor` shows both. A first model call from the gateway is the real proof.
 4. **Cloud:** credentials and network policy are "limited" there, and `agent-skills`, `long-running`, `host-mount` aren't supported (the kit doesn't require them).
 5. **Real Signal link** and a **real cross-version `hermes update`** (the daily job exercises the latter).
 
-## Verified in this audit (arm64 Mac, Docker Desktop)
+## Verified in this audit (arm64 Mac, Docker Desktop, sbx v0.56)
+
+- **Real `sbx create ./kit`** (local, base without the Hermes seed so the installer ran under the real install-phase network policy): both startup hooks ran, Hermes v1.0.7 installed, `hermes-cred-resolve` read the real `SBX_CRED_*_MODE` vars, the gateway process had `HTTPS_PROXY` and `SSL_CERT_FILE`, `chat.signal.org` was reachable through the egress proxy, and `hermes chat --oneshot` completed a model call through the credential proxy.
 
 - Base image builds natively for linux/arm64 (libsignal aarch64 path included).
 - `scripts/smoke.sh`: `signal-cli link` prints a device-link URI (JNI loads, Signal reachable); Hermes v1.0.7 installs with the kit's flags; supervisord runs `hermes-autoupdate`, the gateway, and parks signal-cli.
-- Not run locally: the amd64 build, `sbx run`, and the GitHub Actions workflow itself (`actionlint` is clean).
+- Seeded base (Hermes baked in, ~6 GB uncompressed) passes the same smoke test, including `hermes update --check` on the copied checkout.
+- Not run locally: the amd64 build, a real sandbox on the *seeded* image (a local source build exports the whole 6 GB image and Docker Desktop dropped the connection; a published image doesn't have that problem), a Signal link, and the GitHub Actions workflow itself (`actionlint` is clean).

@@ -36,6 +36,22 @@ if hermes_installed; then
 fi
 
 channel="${HERMES_KIT_CHANNEL:-stable}"
+
+# Fast path: the image carries the stable release CI last tested (see the
+# Dockerfile). Copy it into the volume instead of installing. It was built with
+# the browser, so other choices fall through to the real installer. cp -n never
+# overwrites anything already in the volume.
+seed="${HERMES_SEED_DIR:-/opt/hermes-seed}"
+if [ -x "$seed/hermes-agent/.hermes/bin/hermes" ] && [ "$channel" = stable ] \
+   && case "${HERMES_KIT_BROWSER:-true}" in false|0|no) false ;; *) true ;; esac; then
+  echo "Seeding Hermes from the image into $HERMES_HOME ... (log: $log)"
+  if { echo "=== hermes-bootstrap seed $(date -u +%FT%TZ)"; cp -a -n "$seed/." "$HERMES_HOME/"; } >>"$log" 2>&1 \
+     && hermes_installed && "$HERMES_REAL_BIN" --version >/dev/null 2>&1; then
+    echo "Seeded: $("$HERMES_REAL_BIN" --version 2>/dev/null | head -n1)"
+    exit 0
+  fi
+  echo "warning: seeding failed (see $log); running the upstream installer instead" >&2
+fi
 flags=(--non-interactive --no-gateway-service --skip-computer-use --channel "$channel")
 case "${HERMES_KIT_BROWSER:-true}" in
   false|0|no) flags+=(--skip-browser) ;;

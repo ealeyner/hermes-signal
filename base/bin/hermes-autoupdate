@@ -1,5 +1,5 @@
 #!/bin/bash
-# supervisord program: runs `hermes update --yes` about once a day.
+# supervisord program: runs `hermes update --yes` about every 12 hours.
 #
 # `hermes update` is a no-op when already current. When it does move the
 # checkout, the gateway (started with --external-supervisor) drains and exits
@@ -16,14 +16,14 @@ case "${HERMES_KIT_AUTOUPDATE:-true}" in
   false|0|no|off) echo "hermes-autoupdate: disabled (autoUpdate=false). Parking."; exit 0 ;;
 esac
 
-interval=86400   # after a successful update
-retry=21600      # after a failed one
+interval=43200   # after a successful update (12 h)
+retry=3600       # after a failed one (1 h)
 settle=300       # let boot and the first session finish before touching the checkout
 state="$HERMES_HOME/.kit-autoupdate-next"   # epoch seconds of the next attempt
 
 log() { printf '%s hermes-autoupdate: %s\n' "$(date -u +%FT%TZ)" "$*"; }
 
-# A fresh install is already current: first attempt is a day after it was made.
+# A fresh install is already current: first attempt is one interval after it was made.
 [ -f "$state" ] || echo $(( $(date +%s) + interval )) > "$state"
 
 sleep "$settle"

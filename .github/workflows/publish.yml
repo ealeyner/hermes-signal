@@ -1,14 +1,15 @@
 name: publish
 
-# Daily: find the latest Hermes release, rebuild the base image on the current
+# Every 12 hours: find the latest Hermes release, rebuild the base image on the current
 # sbx/shell, prove on amd64 and arm64 that signal-cli works and that Hermes's
 # installer and CLI still match what the kit expects, then publish the base
 # image and the kit to Docker Hub.
 #
-# Hermes itself is not in the image: sandboxes install it into their ~/.hermes
-# volume at creation and update it with `hermes update` (daily, in-sandbox; see
-# base/bin/hermes-autoupdate). What this workflow keeps fresh is everything
-# around it, and it refuses to publish if the newest Hermes breaks the kit.
+# The base image carries the current stable Hermes as a seed (/opt/hermes-seed).
+# A new sandbox copies it into its ~/.hermes volume, where Hermes owns it and
+# updates itself with `hermes update` (every 12 h, in-sandbox; see
+# base/bin/hermes-autoupdate). This workflow refuses to publish if the newest
+# Hermes breaks the kit.
 #
 # Setup (repo Settings > Secrets and variables > Actions):
 #   secret   DOCKERHUB_USERNAME   Docker Hub user that owns the repos
@@ -18,7 +19,7 @@ name: publish
 
 on:
   schedule:
-    - cron: "23 5 * * *"
+    - cron: "23 5,17 * * *"
   workflow_dispatch:
     inputs:
       force:
@@ -132,6 +133,7 @@ jobs:
           docker buildx build base/ \
             --platform "linux/${{ matrix.arch }}" \
             --build-arg "BASE_IMAGE=${SBX_SHELL%:*}@${SHELL_DIGEST}" \
+            --build-arg "HERMES_RELEASE=${HERMES}" \
             --label "org.opencontainers.image.source=https://github.com/${{ github.repository }}" \
             --label "org.opencontainers.image.revision=${{ github.sha }}" \
             --label "io.github.mcavage.hermes-signal.tested-hermes=${HERMES}" \

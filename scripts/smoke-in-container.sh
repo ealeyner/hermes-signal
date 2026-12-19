@@ -2,8 +2,6 @@
 # Runs inside the base image as the agent user (see smoke.sh).
 set -euo pipefail
 
-export HERMES_KIT_BROWSER=false HERMES_KIT_CHANNEL=stable
-
 need() {
   local msg="$1"; shift
   if "$@"; then printf 'ok    %s\n' "$msg"; else printf 'FAIL  %s\n' "$msg" >&2; exit 1; fi
@@ -16,13 +14,17 @@ echo "== signal-cli: libsignal loads and Signal is reachable"
 out="$(timeout 40 signal-cli-run link -n ci-smoke 2>&1 || true)"
 need "signal-cli link printed a device-link URI" grep -q '^sgnl://linkdevice' <<<"$out"
 
-echo "== Hermes: install the current stable release the way the kit does"
-hermes-bootstrap
+echo "== Hermes: first-create path (copies the seed baked into the image)"
+out="$(hermes-bootstrap 2>&1)"; echo "$out"
+need "bootstrap used the seed baked into the image" grep -q '^Seeded:' <<<"$out"
 version="$(hermes --version 2>&1 | head -n1)"
 echo "installed: $version"
 if [ -n "${EXPECT_HERMES:-}" ] && ! grep -qF "${EXPECT_HERMES#v}" <<<"$version"; then
   echo "::warning::latest release is $EXPECT_HERMES but the installer produced: $version"
 fi
+
+echo "== the seeded checkout can update itself (network)"
+hermes update --check 2>&1 | tail -n 5 || true
 
 echo "== Hermes CLI surface the kit depends on"
 need "gateway run --external-supervisor" grep -q -- '--external-supervisor' <<<"$(hermes gateway run --help 2>&1)"

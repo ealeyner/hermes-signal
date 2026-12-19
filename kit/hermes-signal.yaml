@@ -26,7 +26,7 @@ args:
   autoUpdate:
     default: "true"
     enum: ["true", "false"]
-    description: Run `hermes update --yes` about once a day inside the sandbox
+    description: Run `hermes update --yes` about every 12 hours inside the sandbox
     env: HERMES_KIT_AUTOUPDATE
   channel:
     default: stable
@@ -255,7 +255,7 @@ capabilities:
 
         - Hermes is installed in the persistent volume at `~/.hermes` (code at
           `~/.hermes/hermes-agent`, a git checkout owned by `agent`). Update it with
-          `hermes update` (also run automatically about once a day unless the kit arg
+          `hermes update` (also run automatically about every 12 hours unless the kit arg
           `autoUpdate` is false); the supervised gateway restarts itself on the new code.
         - There is no systemd. Long-running processes run under supervisord:
           `signal-cli` (HTTP daemon on 127.0.0.1:8080) and the Hermes gateway. Use

@@ -9,7 +9,7 @@ Since then: the arm64 base builds and passes `scripts/smoke.sh` on an Apple Sili
 **Not yet done:**
 1. ~~Building and running on arm64~~ (done locally; CI repeats it).
 2. Setting up the Docker Hub secrets so the workflow publishes (README → Automatic updates).
-3. A real `sbx run` (local) and `sbx --cloud run`.
+3. A real sandbox on the published *seeded* image, and `sbx --cloud run`. (A local `sbx create` on an unseeded build passed; see AUDIT.md.)
 4. Linking a real phone.
 5. A real `hermes update` across versions.
 
@@ -91,7 +91,7 @@ Send the bot a message: use *Note to Self* if you linked your own account. You s
 | Test | How | Expect |
 |---|---|---|
 | Gateway self-restart | `hermes gateway restart` | new PID in `hermes-signal status`; Signal still answers |
-| Daily auto-update | `hermes-signal doctor` shows "daily auto-update: on, next attempt …"; to force it, `echo 0 > ~/.hermes/.kit-autoupdate-next && hermes-signal restart autoupdate`, then `hermes-signal logs autoupdate` | `hermes update --yes` runs after the 5-minute settle; gateway respawns if the code moved |
+| Daily auto-update | `hermes-signal doctor` shows "auto-update (12 h): on, next attempt …"; to force it, `echo 0 > ~/.hermes/.kit-autoupdate-next && hermes-signal restart autoupdate`, then `hermes-signal logs autoupdate` | `hermes update --yes` runs after the 5-minute settle; gateway respawns if the code moved |
 | Update path | `hermes update` (or `hermes update --set-channel main` to force a change) | gateway log shows exit 75 → respawn on new version; `hermes --version` changed |
 | Container restart | `sbx stop hs-local && sbx run hs-local` | supervisord back, signal-cli RUNNING, still linked |
 | Re-create keeps state (local) | `sbx rm hs-local`, re-run with the **same `--name`** | volume reattached: bootstrap says "already installed", still linked |
