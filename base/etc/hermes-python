@@ -1,0 +1,12 @@
+#!/bin/sh
+# Python with Hermes's own libraries (hermes_yaml needs ruamel, which lives in
+# Hermes's package-manager environment, not in the system Python).
+#
+# docker/inference's Hermes adapter looks for exactly this path
+# (/opt/hermes-agent/app/.venv/bin/python) before anything else. Hermes here
+# lives in the ~/.hermes volume and its environment directory changes with every
+# `hermes update`, so resolve the newest one at run time.
+home="${HERMES_HOME:-$HOME/.hermes}"
+py="$(ls -tdL "$home"/installs/*/environments/*/venv/bin/python3 2>/dev/null | head -n 1)"
+[ -n "$py" ] || { echo "hermes-python: no Hermes environment under $home/installs yet" >&2; exit 1; }
+PYTHONPATH="$home/hermes-agent${PYTHONPATH:+:$PYTHONPATH}" exec "$py" "$@"

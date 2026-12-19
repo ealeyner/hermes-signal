@@ -60,7 +60,8 @@ args:
     description: Branch or tag of skillsRepo (empty = default branch)
     env: HERMES_KIT_SKILLS_REF
 
-provides: ["hermes-signal@1.1.0"]
+# hermes-agent: mixins that integrate with Hermes (docker/inference) key off this name.
+provides: ["hermes-signal@1.1.0", "hermes-agent@1.1.0"]
 
 capabilities:
   - type: com.docker.sandbox/sbx@1

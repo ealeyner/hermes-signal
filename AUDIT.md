@@ -30,6 +30,12 @@ The kit conforms to the current v3 spec. `sbx kit validate ./kit` builds and val
 | Hermes CLI the kit relies on: `gateway run --external-supervisor` (exit 75 = restart), `update --yes/--check`, `chat --oneshot`, installer flags | Confirmed in the docs, and by `scripts/smoke.sh` against v1.0.7. |
 | signal-cli 0.14.11 and libsignal 0.108.8 pins | Both are the latest bundled pair; the build checks they match. |
 
+## Found later
+
+- **`docker/inference` mixin failed on this kit** (`Hermes managed setup needs its YAML library`): its Hermes adapter needs `hermes_yaml` (ruamel), which only lives in Hermes's PM environment, and looks for Python at `/opt/hermes-agent/app/.venv/bin/python`. Fixed with a wrapper at that path (`base/etc/hermes-python`). Verified: the mixin applies, `config.yaml` gets `custom:docker-managed`, `hermes-cred-resolve` leaves it alone. A live model call wasn't made (no sbx-login binding here).
+- The kit now also `provides` `hermes-agent`, the name the mixin's `integrates` list matches.
+- The seeded published image installs in a real sandbox in ~14 s (`Install Hermes into ~/.hermes`), versus ~5 min for the upstream installer.
+
 ## Open: needs a real sandbox
 
 1. **A real sandbox on the published, seeded image.** The seed copy into a real `~/.hermes` volume is only tested in plain Docker so far.

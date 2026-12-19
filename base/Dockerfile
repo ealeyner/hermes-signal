@@ -88,6 +88,8 @@ RUN /opt/signal-cli/bin/signal-cli --version \
 COPY --chmod=0755 bin/ /opt/hermes-signal/bin/
 COPY etc/supervisord.conf /etc/hermes-signal/supervisord.conf
 COPY etc/profile.sh /etc/hermes-signal/profile.sh
+# Where docker/inference's Hermes adapter looks for Hermes's Python (see the file).
+COPY --chmod=0755 etc/hermes-python /opt/hermes-agent/app/.venv/bin/python
 
 # Every bash (interactive, login, and the non-interactive one sbx launches the
 # agent through via BASH_ENV) picks up the kit environment, including the

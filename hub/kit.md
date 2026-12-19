@@ -27,6 +27,18 @@ sbx run --name hermes mcavage/hermes-signal:latest
 Cloud sandbox: `sbx --cloud secret set anthropic && sbx --cloud run mcavage/hermes-signal:latest`.
 Web console: **New → add a public kit →** `mcavage/hermes-signal:latest`. Pick **Small (2 vCPU / 4 GB)** or larger.
 
+### Run it 24/7 (sbx+)
+
+```bash
+sbx run --type included --ttl none --name hermes-24x7 --cloud mcavage/hermes-signal
+```
+
+`--type included` uses the cloud sandbox that comes with your sbx+ plan and `--ttl none` removes the deadline (your account has to allow that). Then `sbx --cloud exec -it hermes-24x7 bash` and link Signal as below. In cloud sandboxes `~/.hermes` lives on the sandbox's own disk, not a separate volume: it survives stop and resume, but deleting the sandbox deletes the Signal link and your Hermes state. `sbx` prints a warning about this; it is expected.
+
+### Docker AI Models instead of your own key
+
+Add the `docker/inference` kit: `sbx run --kit docker/inference mcavage/hermes-signal:latest` (or `sbx --cloud run --kit docker/inference ...`). It configures Hermes to use Docker-hosted models.
+
 Add your own skills repo with `--kit-arg hermes-signal.skillsRepo=https://github.com/<you>/skills`.
 
 ### Link Signal (once, inside the sandbox)

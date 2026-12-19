@@ -145,6 +145,18 @@ sbx --cloud run <you>/hermes-signal:1.0.0 \
 #   web console: New → add a public kit → <you>/hermes-signal:1.0.0
 ```
 
+### Run it 24/7 on sbx+
+
+```bash
+sbx run --type included --ttl none --name hermes-24x7 --cloud mcavage/hermes-signal
+```
+
+`--type included` is the cloud sandbox that comes with an sbx+ plan, and `--ttl none` removes the deadline (the account has to allow it). Then `sbx --cloud exec -it hermes-24x7 bash` to link Signal. The warning `kit storage at /home/agent/.hermes is not provisioned for cloud sandboxes` is expected: cloud sandboxes have no separate volume, so `~/.hermes` lives on the sandbox's own disk. It survives stop/resume but not deleting the sandbox.
+
+### Docker AI Models
+
+`--kit docker/inference` works as a mixin: it points Hermes at Docker-hosted models (`provider: custom:docker-managed`) and the kit leaves that choice alone. This needs `/opt/hermes-agent/app/.venv/bin/python` (`base/etc/hermes-python`), the path the mixin's Hermes adapter looks for, and `provides: hermes-agent` so tools that match on the agent name (the web console) offer it.
+
 **Choose at least Small (2 vCPU / 4 GB).** At 2 GB, Hermes's optional web-UI build gets OOM-killed. That's non-fatal, and the kit reports it. The first create runs the Hermes installer, which takes a few minutes.
 
 ### First-time Signal setup (inside the sandbox)
