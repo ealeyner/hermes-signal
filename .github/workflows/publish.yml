@@ -35,7 +35,7 @@ on:
       - base/**
       - kit/**
       - kit-set/**
-      - scripts/**
+      - scripts/smoke*.sh
       - .github/workflows/publish.yml
 
 concurrency:
@@ -85,7 +85,7 @@ jobs:
           # Everything that determines the published bytes or the verdict of the smoke test.
           fp="$({
             echo "$shell_digest"; echo "$hermes"
-            git ls-files base kit kit-set scripts | LC_ALL=C sort | xargs sha256sum
+            git ls-files base kit kit-set scripts/smoke.sh scripts/smoke-in-container.sh | LC_ALL=C sort | xargs sha256sum
           } | sha256sum | cut -c1-12)"
 
           # signal-cli older than ~2 months can stop working against Signal's servers.
