@@ -29,7 +29,18 @@ sbx run --name hermes mcavage/hermes-signal:latest
 
 Add your skills with `--kit-arg hermes-signal.skillsRepo=https://github.com/<you>/skills`. The first start pulls the container image into the sandbox's Docker engine, so give it a few minutes before the first `hermes` attach.
 
-In cloud sandboxes `~/.hermes` and the Signal data live on the sandbox's own disk (the `kit storage … is not provisioned for cloud sandboxes` warning is expected). They survive stop and resume, and go when the sandbox is deleted.
+In cloud sandboxes `~/.hermes` and the Signal data live on the sandbox's own disk by default (the `kit storage … is not provisioned for cloud sandboxes` warning is expected): they survive stop and resume, and go when the sandbox is deleted. To make both survive sandbox deletes/recreates while keeping Signal keys isolated from the agent, attach two cloud volumes:
+
+```bash
+sbx --cloud volume create hermes-home
+sbx --cloud volume create hermes-signal-keys
+sbx --cloud run --type included --ttl none --name hermes-24x7 \
+  -v hermes-home:/home/agent/.hermes \
+  -v hermes-signal-keys:/var/lib/hermes-signal/signal-cli \
+  mcavage/hermes-signal:latest
+```
+
+Cloud volumes save a snapshot when the sandbox exits, so always run `sbx --cloud stop hermes-24x7` before removing and recreating it. You can also take a portable ~10–15 MB backup of Hermes state + Signal keys (excluding disposable caches) any time with `hermes-signal backup` and restore it into a new sandbox with `hermes-signal restore <archive.tar.gz>`.
 
 ## Link Signal
 
@@ -107,6 +118,7 @@ Pass with `--kit-arg hermes-signal.<name>=<value>`.
 | Status / logs | `hermes-signal status` · `hermes-signal logs gateway\|signal\|browser\|bootstrap\|autoupdate` |
 | Restart | `hermes gateway restart` · `hermes-signal restart signal\|browser\|gateway\|all` |
 | New signal-cli or base image | `hermes-signal upgrade` |
+| Backup / migrate state + Signal keys | `hermes-signal backup` → `sbx --cloud cp` → `hermes-signal restore <archive.tar.gz>` |
 | Change kit behaviour | edit the descriptor → rebuild → create a **new** sandbox (a restart doesn't re-read the kit) |
 
 ## Skills

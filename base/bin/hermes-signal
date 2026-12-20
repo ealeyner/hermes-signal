@@ -12,6 +12,8 @@
 #   hermes-signal restart [signal|gateway|browser|autoupdate|all]
 #   hermes-signal update                             update Hermes now (suspends services during update)
 #   hermes-signal upgrade                            pull the newest published images and recreate the containers
+#   hermes-signal backup [archive.tar.gz]            snapshot Hermes state + Signal keys (~10-15 MB, excludes caches)
+#   hermes-signal restore <archive.tar.gz>           restore a backup into this sandbox
 #   hermes-signal reset                              forget the local Signal link
 set -uo pipefail
 . /opt/hermes-signal/bin/hermes-signal-lib
@@ -22,6 +24,9 @@ need_e164() { [[ "$1" =~ ^\+[1-9][0-9]{6,14}$ ]] || die "'$1' is not an E.164 nu
 [ "$HS_ROLE" = sandbox ] || die "run this from the sandbox admin shell (sbx exec -it <name> bash); it needs the Docker socket, which the agent's container deliberately doesn't have"
 
 ensure_services() { /opt/hermes-signal/bin/hermes-containers ensure >/dev/null; }
+as_root() { if [ "$(id -u)" = 0 ]; then "$@"; else sudo -n "$@"; fi; }
+ctr_running() { [ "$(docker inspect -f '{{.State.Running}}' "$1" 2>/dev/null)" = true ]; }
+SIGNAL_DIR=/var/lib/hermes-signal/signal-cli
 # supervisorctl for the Hermes gateway / autoupdate programs.
 gwctl() { docker exec "$HS_HERMES_CTR" supervisorctl -c /etc/hermes-signal/supervisord-hermes.conf "$@"; }
 # The linked account's number, or nothing.
@@ -160,6 +165,149 @@ cmd_restart() {
 cmd_update()  { exec /opt/hermes-signal/bin/hermes-autoupdate --now; }
 cmd_upgrade() { exec /opt/hermes-signal/bin/hermes-containers upgrade; }
 
+check_tar_paths() {
+  local bad
+  tar -tzf "$1" >/dev/null 2>&1 || die "not a valid gzip tar archive: $1"
+  bad="$(tar -tzf "$1" | grep -E '(^/|(^|/)\.\.(/|$))' | head -n1 || true)"
+  [ -z "$bad" ] || die "refusing unsafe path in archive: $bad"
+}
+
+cmd_backup() {
+  local out="${1:-/tmp/hermes-signal-backup-$(date -u +%Y%m%d-%H%M%S).tar.gz}"
+  local stage was_signal=0 was_gateway=0 resumed=0 ver=""
+  umask 077
+  stage="$(mktemp -d)"
+
+  exec 8>/tmp/hermes-containers-up.lock
+  flock 8
+
+  ctr_running "$HS_SIGNAL_CTR" && was_signal=1
+  if ctr_running "$HS_HERMES_CTR"; then
+    gwctl status hermes-gateway 2>/dev/null | grep -q RUNNING && was_gateway=1
+    ver="$(docker exec "$HS_HERMES_CTR" "$HERMES_REAL_BIN" --version 2>/dev/null | head -n1 || true)"
+  fi
+
+  cleanup_backup() {
+    if [ "$resumed" = 0 ]; then
+      resumed=1
+      [ "$was_signal" = 1 ] && docker start "$HS_SIGNAL_CTR" >/dev/null 2>&1 || true
+      [ "$was_gateway" = 1 ] && gwctl start hermes-gateway >/dev/null 2>&1 || true
+      exec 8>&- 2>/dev/null || true
+    fi
+    rm -rf "$stage"
+  }
+  trap 'cleanup_backup; exit 130' INT TERM
+
+  # Briefly pause gateway + signal so SQLite databases flush cleanly.
+  [ "$was_gateway" = 1 ] && gwctl stop hermes-gateway >/dev/null 2>&1 || true
+  [ "$was_signal" = 1 ] && docker stop -t 15 "$HS_SIGNAL_CTR" >/dev/null 2>&1 || true
+
+  # Archive Hermes user state as uid 1000 (never as root; skip 3.6+ GB of
+  # disposable runtime/caches that re-seed from the image).
+  tar -C "$HERMES_HOME" \
+    --exclude=./tools --exclude=./cache --exclude=./hermes-agent --exclude=./installs \
+    --exclude=./logs --exclude=./backups --exclude=./state-snapshots --exclude=./runtime \
+    --exclude=./audio_cache --exclude=./image_cache --exclude=./terminal-sessions \
+    --exclude=./source-checks --exclude=./plugin-update-checks --exclude=./pending_messages \
+    --exclude=./gateway --exclude=./telemetry --exclude=./.curator_backups \
+    --exclude=./.disk_reserve --exclude=./models_dev_cache.* --exclude=./provider_models_cache.* \
+    --exclude=./gateway.pid --exclude=./gateway.sock --exclude=./gateway.lock \
+    --exclude=./gateway-starts.log --exclude=./gateway_state.json \
+    --exclude=./processes.json --exclude=./spawn-ledger.json \
+    --exclude=./.kit-* --exclude=./.hermes-update-* \
+    --exclude=./*.lock --exclude=./*.bak-* \
+    -czf "$stage/hermes.tar.gz" . || { cleanup_backup; die "failed to archive $HERMES_HOME"; }
+
+  local members=(manifest.txt hermes.tar.gz)
+  if as_root test -d "$SIGNAL_DIR" && [ -n "$(as_root ls -A "$SIGNAL_DIR" 2>/dev/null)" ]; then
+    as_root tar -C "$SIGNAL_DIR" -czf "$stage/signal.tar.gz" . || { cleanup_backup; die "failed to archive $SIGNAL_DIR"; }
+    as_root chown "$(id -u):$(id -g)" "$stage/signal.tar.gz"
+    chmod 600 "$stage/signal.tar.gz"
+    members+=(signal.tar.gz)
+  fi
+
+  {
+    printf 'format=hermes-signal-backup-v1\n'
+    printf 'created=%s\n' "$(date -u +%FT%TZ)"
+    [ -n "$ver" ] && printf 'hermes=%s\n' "$ver"
+    printf 'signal=%s\n' "$([ "${#members[@]}" -ge 3 ] && echo yes || echo no)"
+  } > "$stage/manifest.txt"
+
+  mkdir -p "$(dirname "$out")"
+  tar -C "$stage" -czf "$out" "${members[@]}" || { cleanup_backup; die "failed to write $out"; }
+  chmod 600 "$out"
+
+  cleanup_backup
+  trap - INT TERM
+
+  local sz; sz="$(du -h "$out" | awk '{print $1}')"
+  echo "Backup written: $out ($sz, mode 0600 — contains .env and Signal keys)"
+  echo "Copy off a cloud sandbox with: sbx --cloud cp <sandbox>:$out ./$(basename "$out")"
+}
+
+cmd_restore() {
+  local src="${1:-}" stage was_signal=0 resumed=0
+  [ -n "$src" ] || die "usage: hermes-signal restore <archive.tar.gz>"
+  [ -f "$src" ] || die "archive not found: $src"
+
+  umask 077
+  check_tar_paths "$src"
+  stage="$(mktemp -d)"
+  tar -xzf "$src" -C "$stage" --no-same-owner || { rm -rf "$stage"; die "failed to unpack $src"; }
+  [ -f "$stage/hermes.tar.gz" ] || [ -f "$stage/signal.tar.gz" ] || { rm -rf "$stage"; die "not a hermes-signal backup (missing hermes.tar.gz / signal.tar.gz)"; }
+  [ -f "$stage/hermes.tar.gz" ] && check_tar_paths "$stage/hermes.tar.gz"
+  [ -f "$stage/signal.tar.gz" ] && check_tar_paths "$stage/signal.tar.gz"
+
+  exec 8>/tmp/hermes-containers-up.lock
+  flock 8
+
+  ctr_running "$HS_SIGNAL_CTR" && was_signal=1
+
+  cleanup_restore() {
+    if [ "$resumed" = 0 ]; then
+      resumed=1
+      if [ "$was_signal" = 1 ] || docker inspect "$HS_SIGNAL_CTR" >/dev/null 2>&1; then
+        docker start "$HS_SIGNAL_CTR" >/dev/null 2>&1 || true
+      fi
+      if ctr_running "$HS_HERMES_CTR"; then
+        gwctl restart hermes-gateway >/dev/null 2>&1 || gwctl start hermes-gateway >/dev/null 2>&1 || true
+      fi
+      exec 8>&- 2>/dev/null || true
+    fi
+    rm -rf "$stage"
+  }
+  trap 'cleanup_restore; exit 130' INT TERM
+
+  ctr_running "$HS_HERMES_CTR" && gwctl stop hermes-gateway >/dev/null 2>&1 || true
+  [ "$was_signal" = 1 ] && docker stop -t 15 "$HS_SIGNAL_CTR" >/dev/null 2>&1 || true
+
+  if [ -f "$stage/hermes.tar.gz" ]; then
+    mkdir -p "$HERMES_HOME"
+    # Drop stale SQLite WAL/SHM files before restoring databases.
+    rm -f "$HERMES_HOME"/state.db-wal "$HERMES_HOME"/state.db-shm \
+          "$HERMES_HOME"/kanban.db-wal "$HERMES_HOME"/kanban.db-shm \
+          "$HERMES_HOME"/projects.db-wal "$HERMES_HOME"/projects.db-shm
+    tar -xzf "$stage/hermes.tar.gz" -C "$HERMES_HOME" --no-same-owner \
+      || { cleanup_restore; die "failed to restore $HERMES_HOME"; }
+    as_root install -d -m 0755 "$(dirname "$HS_DIRTY_MARKER")"
+    as_root install -m 0644 /dev/null "$HS_DIRTY_MARKER"
+  fi
+
+  if [ -f "$stage/signal.tar.gz" ]; then
+    as_root install -d -o 1001 -g 1001 -m 0700 "$SIGNAL_DIR"
+    as_root find "$SIGNAL_DIR" -mindepth 1 -delete 2>/dev/null || true
+    as_root tar -xzf "$stage/signal.tar.gz" -C "$SIGNAL_DIR" --no-same-owner \
+      || { cleanup_restore; die "failed to restore $SIGNAL_DIR"; }
+    as_root chown -R 1001:1001 "$SIGNAL_DIR"
+    as_root chmod 0700 "$SIGNAL_DIR"
+  fi
+
+  cleanup_restore
+  trap - INT TERM
+
+  echo "Restored from $src. Check health with: hermes-signal doctor"
+}
+
 cmd_reset() {
   read -r -p "Forget the local Signal link? (remove the device from the phone's Linked devices too) [y/N] " a
   [ "$a" = y ] || exit 1
@@ -178,6 +326,8 @@ case "${1:-}" in
   restart)    shift; cmd_restart "$@" ;;
   update)     shift; cmd_update "$@" ;;
   upgrade)    shift; cmd_upgrade "$@" ;;
+  backup)     shift; cmd_backup "$@" ;;
+  restore)    shift; cmd_restore "$@" ;;
   reset)      cmd_reset ;;
-  *) sed -n '2,16p' "$0" | sed 's/^# \{0,1\}//'; exit 2 ;;
+  *) sed -n '2,18p' "$0" | sed 's/^# \{0,1\}//'; exit 2 ;;
 esac

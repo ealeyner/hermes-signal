@@ -230,9 +230,11 @@ cmd_up() {
   ensure_network
   apply_firewall
   as_root install -d -m 0755 /var/lib/hermes-signal
-  # The Signal identity keys live on the sandbox's own disk, not a volume: they go
-  # when the sandbox does.
+  # The Signal identity keys live on the sandbox's own disk (or a dedicated
+  # cloud volume mounted here), never inside hs-hermes. Ensure uid 1001 owns
+  # everything inside in case a cloud volume snapshot restored root ownership.
   as_root install -d -o 1001 -g 1001 -m 0700 "$SIGNAL_DIR"
+  as_root chown -R 1001:1001 "$SIGNAL_DIR"
   as_root install -d -o 1000 -g 1000 -m 0700 "$HS_AUTOUPDATE_DIR"
   # Create bind sources as the agent user: Docker would create missing ones as root.
   mkdir -p "$HERMES_HOME/logs" "$HERMES_HOME/tools"
