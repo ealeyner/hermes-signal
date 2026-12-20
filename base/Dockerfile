@@ -93,7 +93,7 @@ RUN /opt/signal-cli/bin/signal-cli --version \
 
 # Kit scripts and supervisord config.
 COPY --chmod=0755 bin/ /opt/hermes-signal/bin/
-COPY etc/supervisord.conf etc/supervisord-hermes.conf etc/seccomp-chromium.json /etc/hermes-signal/
+COPY etc/supervisord-hermes.conf etc/seccomp-chromium.json /etc/hermes-signal/
 COPY etc/profile.sh /etc/hermes-signal/profile.sh
 # Where docker/inference's Hermes adapter looks for Hermes's Python (see the file).
 COPY --chmod=0755 etc/hermes-python /opt/hermes-agent/app/.venv/bin/python
@@ -114,7 +114,7 @@ RUN set -eux; \
 # proxy CA to, or `hermes update` fails with CERTIFICATE_VERIFY_FAILED.
 ENV HERMES_HOME=/home/agent/.hermes \
     PATH=/opt/hermes-signal/bin:/home/agent/.local/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin \
-    SIGNAL_HTTP_URL=http://127.0.0.1:8080 \
+    SIGNAL_HTTP_URL=http://signal:8080 \
     SSL_CERT_FILE=/etc/ssl/certs/ca-certificates.crt \
     REQUESTS_CA_BUNDLE=/etc/ssl/certs/ca-certificates.crt \
     CURL_CA_BUNDLE=/etc/ssl/certs/ca-certificates.crt \
@@ -127,7 +127,7 @@ ENTRYPOINT ["/opt/hermes-signal/bin/hermes"]
 CMD []
 
 # --target runtime: everything except the seed. This is what the two containers
-# of isolation=containers run from (the sandbox's Docker engine pulls it, and the
+# of the kit run from (the sandbox's Docker engine pulls it, and the
 # seed is already in the agent's volume by then), about half the size.
 # Default target (below): runtime + the Hermes seed, which is the kit's workload.
 FROM runtime AS seeded

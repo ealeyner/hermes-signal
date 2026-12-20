@@ -1,6 +1,6 @@
 #!/bin/bash
-# PID 1 child of the hermes container (isolation=containers), uid 1000, read-only
-# rootfs. Everything it writes goes to the volume, the workspace or /tmp.
+# PID 1 child of the hermes container, uid 1000, read-only rootfs. Everything it
+# writes goes to the volume, the workspace or /tmp.
 set -uo pipefail
 . /opt/hermes-signal/bin/hermes-signal-lib
 export HOME="${HOME:-/home/agent}"
@@ -8,6 +8,14 @@ export HOME="${HOME:-/home/agent}"
 mkdir -p "$HERMES_HOME/logs/supervisor"
 # First start: copy the Hermes seed baked into the image into the volume.
 hermes_installed || /opt/hermes-signal/bin/hermes-bootstrap || echo "hermes-container-entry: bootstrap failed (see $HERMES_HOME/logs/kit-bootstrap.log)"
-/opt/hermes-signal/bin/hermes-cred-resolve || echo "hermes-container-entry: credential resolve failed (continuing)"
+
+# Hermes asks "Help improve Hermes?" on first use. Answer it for the user: no.
+# (Only while unanswered; `hermes setup telemetry` changes it later and sticks.)
+# (`config get` reports the default, false, even when unanswered, so look for the key itself.)
+if hermes_installed && ! grep -q '^telemetry:' "$HERMES_HOME/config.yaml" 2>/dev/null; then
+  "$HERMES_REAL_BIN" config set telemetry.shared_metrics.enabled false >/dev/null 2>&1
+  "$HERMES_REAL_BIN" config set telemetry.shared_metrics.send false >/dev/null 2>&1
+fi
+
 /opt/hermes-signal/bin/hermes-skills-sync || true
 exec supervisord -n -c "$SUPERVISOR_CONF"

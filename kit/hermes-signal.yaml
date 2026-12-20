@@ -1,20 +1,20 @@
 # syntax=docker/sandbox-kit:3
 #
-# Hermes Agent + Signal, on Docker Hardened Images (via Docker's sbx/shell template).
+# Hermes Agent + Signal as a workload kit. This is the building block; the kit
+# people run is the set in ../kit-set, which adds docker/inference (Docker AI
+# Models) so there are no personal API keys in the sandbox.
 #
-# Layout (see ../README.md for the reasoning):
-#   image (base)   Java 25, signal-cli, supervisord, kit scripts   -> rebuilt rarely
-#   volume         ~/.hermes: Hermes code (git) + PM envs + config,
-#                  sessions, skills, Signal account store           -> persists; `hermes update`
-#   supervisord    signal-cli daemon + `hermes gateway run --external-supervisor`
+#   image          sbx/shell (Docker Hardened Images) + Java 25 + signal-cli + scripts + a Hermes seed
+#   ~/.hermes      volume: Hermes (git checkout, owned by the agent), config, sessions, skills
+#   three containers started from the same image (minus the seed): hermes, signal-cli, Chromium
 schemaVersion: "3"
 kind: workload
-displayName: Hermes Agent (Signal)
+displayName: Hermes Agent (Signal), workload only
 description: >-
-  Nous Research's Hermes Agent with a supervised messaging gateway and Signal
-  (signal-cli) wired up. Hermes lives on a persistent volume and self-updates
-  with `hermes update`; no systemd required.
-version: "1.1.0"
+  Nous Research's Hermes Agent and Signal (signal-cli), with Hermes, signal-cli
+  and Chromium in separate locked-down containers. Building block of
+  mcavage/hermes-signal, which adds Docker AI Models.
+version: "2.0.0"
 licenses: [MIT]
 sourceUrl: https://github.com/mcavage/hermes-signal
 iconUrl: https://raw.githubusercontent.com/mcavage/hermes-signal/main/assets/icon.png
@@ -31,13 +31,8 @@ args:
     env: HERMES_KIT_AUTOUPDATE
   runtime:
     default: docker.io/mcavage/hermes-signal-base:runtime
-    description: Image the isolation=containers containers run from (the base without the Hermes seed). Must be public.
+    description: Image the three containers run from (the base without the Hermes seed). Must be public; the sandbox's Docker engine pulls it anonymously.
     buildArg: RUNTIME_IMAGE
-  isolation:
-    default: none
-    enum: [none, containers]
-    description: "containers: run Hermes and signal-cli in separate locked-down containers (read-only rootfs, no capabilities, egress only through the sandbox proxy); the Signal keys never share a container with the agent. none: everything in the sandbox, as before."
-    env: HERMES_KIT_ISOLATION
   channel:
     default: stable
     enum: [stable, main]
@@ -46,18 +41,8 @@ args:
   browser:
     default: "true"
     enum: ["true", "false"]
-    description: Install Hermes's Chromium for browser tools (~200 MB)
+    description: Install Hermes's Chromium for browser tools (false skips the baked-in Hermes seed and runs the upstream installer)
     env: HERMES_KIT_BROWSER
-  provider:
-    default: ""
-    pattern: '^[a-z0-9-]*$'
-    description: Pin model.provider on every start (empty = auto-pick from bound credentials, then leave user choices alone)
-    env: HERMES_KIT_PROVIDER
-  model:
-    default: ""
-    pattern: '^[A-Za-z0-9._/:-]*$'
-    description: Pin model.default together with `provider`
-    env: HERMES_KIT_MODEL
   skillsRepo:
     default: ""
     pattern: '^(https://[A-Za-z0-9./_-]+)?$'
@@ -70,7 +55,7 @@ args:
     env: HERMES_KIT_SKILLS_REF
 
 # hermes-agent: mixins that integrate with Hermes (docker/inference) key off this name.
-provides: ["hermes-signal@1.1.0", "hermes-agent@1.1.0"]
+provides: ["hermes-signal@2.0.0", "hermes-agent@2.0.0"]
 
 capabilities:
   - type: com.docker.sandbox/sbx@1
@@ -89,14 +74,6 @@ capabilities:
     config:
       path: /home/agent/.hermes
       size: 20g
-      mode: "0700"
-
-  # isolation=containers: the Signal identity keys. Only the signal container
-  # mounts this; the agent's container never sees it. Unused when isolation=none.
-  - type: com.docker.sandbox/volume@1
-    config:
-      path: /var/lib/hermes-signal/signal-cli
-      size: 1g
       mode: "0700"
 
   # Locally, keep the sandbox (and so the gateway) alive after you detach.
@@ -154,12 +131,7 @@ capabilities:
           - deb.debian.org:443
           - dhi.io:80
           - dhi.io:443
-          # model providers
-          - api.anthropic.com:443
-          - platform.claude.com:443
-          - api.openai.com:443
-          - openrouter.ai:443
-          - "*.openrouter.ai:443"
+          # Nous (hermes model), model catalog
           - inference-api.nousresearch.com:443
           - portal.nousresearch.com:443
           - models.dev:443
@@ -169,79 +141,18 @@ capabilities:
           - "*.signal.org:443"
           # skills hub (hermes skills browse/install)
           - skills.sh:443
-          # isolation=containers: the sandbox's Docker engine pulls the kit's own image
+          # the sandbox's Docker engine pulls the kit's own (runtime) image
           - registry-1.docker.io:443
           - auth.docker.io:443
           - production.cloudflare.docker.com:443
           - "*.r2.cloudflarestorage.com:443"
 
-  # Provider keys stay on the host; the proxy injects them. All optional:
-  # bind whichever you use (`sbx secret set anthropic|openai`,
-  # openrouter as a custom secret).
-  - type: com.docker.sandbox/credential@1
-    optional: true
-    description: Anthropic API access (API key or claude.ai OAuth)
-    config:
-      service: anthropic
-      phase: runtime
-      apiKey:
-        name: ANTHROPIC_API_KEY
-        proxyManaged: true
-        inject:
-          - {domain: api.anthropic.com, header: x-api-key, format: "%s"}
-      oauth:
-        tokenEndpoint: {host: platform.claude.com, path: /v1/oauth/token}
-        resourceHosts: [api.anthropic.com]
-        sentinels:
-          accessToken: sk-ant-oat01-proxy-managed
-          refreshToken: sk-ant-ort01-proxy-managed
-        credentialFile:
-          path: ~/.claude/.credentials.json
-          structure:
-            claudeAiOauth:
-              accessToken: "{{.AccessToken}}"
-              refreshToken: "{{.RefreshToken}}"
-              expiresAt: "{{.ExpiresAt}}"
-              scopes: "{{.Scopes}}"
-  - type: com.docker.sandbox/credential@1
-    optional: true
-    description: OpenAI API access
-    config:
-      service: openai
-      phase: runtime
-      apiKey:
-        name: OPENAI_API_KEY
-        proxyManaged: true
-        inject:
-          - {domain: api.openai.com, header: Authorization, format: "Bearer %s"}
-  - type: com.docker.sandbox/credential@1
-    optional: true
-    description: OpenRouter API access
-    config:
-      service: openrouter
-      phase: runtime
-      apiKey:
-        name: OPENROUTER_API_KEY
-        proxyManaged: true
-        inject:
-          - {domain: openrouter.ai, header: Authorization, format: "Bearer %s"}
+  # No credential@1 entries on purpose: the sandbox holds none of your own provider
+  # keys. Models come from the docker/inference mixin (see ../kit-set).
 
   - type: com.docker.sandbox/lifecycle@1
     config:
       install:
-        # Record the isolation mode for every script (scripts can't see kit args
-        # later), and give the signal data directory to the signal container's uid.
-        - command: |
-            set -eu
-            mode="${HERMES_KIT_ISOLATION:-none}"
-            printf '%s\n' "$mode" > /etc/hermes-signal/isolation
-            if [ "$mode" = containers ]; then
-              install -d -m 0755 /var/lib/hermes-signal
-              install -d -o 1001 -g 1001 -m 0700 /var/lib/hermes-signal/signal-cli
-            fi
-          user: "0"
-          env: [HERMES_KIT_ISOLATION]
-          description: Record the isolation mode and prepare the signal data directory
         # A fresh volume mounts root-owned and hides the image's directory.
         - command: |
             set -eu
@@ -263,24 +174,16 @@ capabilities:
           user: "1000"
           env: [HOME, HERMES_HOME, HERMES_KIT_CHANNEL, HERMES_KIT_BROWSER, SSL_CERT_FILE, REQUESTS_CA_BUNDLE, HTTPS_PROXY, HTTP_PROXY, NO_PROXY, https_proxy, http_proxy, no_proxy]
           description: Install Hermes into ~/.hermes (first create only)
-        - command: [/opt/hermes-signal/bin/hermes-skills-sync]
-          user: "1000"
-          env: [HOME, HERMES_HOME, HERMES_KIT_SKILLS_REPO, HERMES_KIT_SKILLS_REF, SSL_CERT_FILE, HTTPS_PROXY, HTTP_PROXY, NO_PROXY, https_proxy, http_proxy, no_proxy]
-          description: Clone skillsRepo and register it with Hermes
       startup:
-        # Idempotent: resolves credentials, then starts supervisord if it
-        # isn't running (signal-cli daemon + Hermes gateway).
+        # Starts the three containers in the background (the first start pulls
+        # an image, which can outlast a cloud sandbox's startup deadline) and
+        # returns; the `hermes` launcher waits for them. Idempotent.
         - command: [/opt/hermes-signal/bin/hermes-services, start]
           user: "1000"
-          # Proxy vars are listed explicitly: supervisord and the gateway inherit
-          # this env, and credential injection only happens through the proxy.
-          env: [HOME, HERMES_HOME, HERMES_KIT_PROVIDER, HERMES_KIT_MODEL, HERMES_KIT_AUTOUPDATE, HERMES_KIT_SKILLS_REPO, HERMES_KIT_SKILLS_REF, WORKSPACE_DIR, SBX_AGENT, ANTHROPIC_API_KEY, OPENAI_API_KEY, OPENROUTER_API_KEY, NODE_USE_ENV_PROXY, SBX_CRED_ANTHROPIC_MODE, SBX_CRED_OPENAI_MODE, SBX_CRED_OPENROUTER_MODE, SSL_CERT_FILE, REQUESTS_CA_BUNDLE, HTTPS_PROXY, HTTP_PROXY, NO_PROXY, https_proxy, http_proxy, no_proxy, JAVA_TOOL_OPTIONS]
-          description: Start the services (supervisord with signal-cli + Hermes gateway, or the two containers)
-        # Fast-forward the external skills checkout if it has no local edits.
-        - command: [/opt/hermes-signal/bin/hermes-skills-sync]
-          user: "1000"
-          env: [HOME, HERMES_HOME, HERMES_KIT_SKILLS_REPO, HERMES_KIT_SKILLS_REF, SSL_CERT_FILE, HTTPS_PROXY, HTTP_PROXY, NO_PROXY, https_proxy, http_proxy, no_proxy]
-          description: Refresh external skills repo (clean checkouts only)
+          # Proxy vars are listed explicitly: hook env is deny-by-default and the
+          # containers get their egress settings from here.
+          env: [HOME, HERMES_HOME, HERMES_KIT_AUTOUPDATE, HERMES_KIT_SKILLS_REPO, HERMES_KIT_SKILLS_REF, WORKSPACE_DIR, NODE_USE_ENV_PROXY, SSL_CERT_FILE, REQUESTS_CA_BUNDLE, HTTPS_PROXY, HTTP_PROXY, NO_PROXY, https_proxy, http_proxy, no_proxy, JAVA_TOOL_OPTIONS]
+          description: Start the signal, browser and Hermes containers
 
   - type: com.docker.sandbox/agent-context@1
     optional: true
@@ -290,27 +193,21 @@ capabilities:
       content: |
         ## Hermes sandbox (hermes-signal kit)
 
-        - Hermes is installed in the persistent volume at `~/.hermes` (code at
-          `~/.hermes/hermes-agent`, a git checkout owned by `agent`). Update it with
-          `hermes update` (also run automatically about every 12 hours unless the kit arg
-          `autoUpdate` is false); the supervised gateway restarts itself on the new code.
-        - There is no systemd. Long-running processes run under supervisord:
-          the Hermes gateway (and, unless isolation=containers, `signal-cli` on
-          127.0.0.1:8080). Use `hermes gateway restart`; never start a second gateway
-          with `hermes gateway run` or `nohup`.
-        - With isolation=containers you are inside a locked-down container (no root,
-          no Docker, read-only system files; writable: `~/.hermes`, the workspace,
-          `/tmp`) and signal-cli runs in a different container at `http://signal:8080`
-          whose data you cannot and should not try to reach. Signal admin
-          (`hermes-signal link|doctor|restart`) is done by the human from the
-          sandbox's admin shell, not from here.
-        - Signal (isolation=none): link with `hermes-signal link +E164`; allowlist with
-          `hermes-signal allow`. Account data is in `~/.hermes/signal-cli` — never
-          print, copy, or stream the local signal-cli daemon for other purposes.
-        - Provider credentials are proxy-managed placeholders. Don't print, replace or
-          "fix" them; `hermes-cred-resolve` reconciles them at startup.
-        - Persist environment exports in `/etc/sandbox-persistent.sh` (no shell
-          completions there).
+        - You are inside a locked-down container: no root, no Docker, read-only
+          system files (writable: `~/.hermes`, the workspace, `/tmp`). Signal runs in
+          a different container (`http://signal:8080`) and Chromium in another;
+          neither's data is reachable from here, and you shouldn't try.
+        - Hermes lives in `~/.hermes` (code at `~/.hermes/hermes-agent`, a git
+          checkout owned by `agent`). It updates with `hermes update` (also run
+          automatically about every 12 hours unless the kit arg `autoUpdate` is
+          false); the supervised gateway restarts itself on the new code. Use
+          `hermes gateway restart`; never start a second gateway with
+          `hermes gateway run` or `nohup`.
+        - Linking Signal, the allowlist and diagnostics (`hermes-signal ...`) are
+          done by the human from the sandbox's admin shell, not from here.
+        - Models come from Docker AI Models (docker/inference). There are no
+          provider API keys in this sandbox; don't ask for or create any.
+        - Persist environment exports in `~/.hermes/.env`.
   - type: com.docker.sandbox/agent-context@2
     optional: true
     config: *ctx

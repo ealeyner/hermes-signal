@@ -1,5 +1,5 @@
 #!/bin/bash
-# PID 1 child of the signal container (isolation=containers): keeps signal-cli's
+# PID 1 child of the signal container : keeps signal-cli's
 # HTTP daemon running for the linked account, and waits quietly until there is one.
 # Runs as uid 1001; /data/signal-cli (the only writable data) is its own mount.
 set -uo pipefail

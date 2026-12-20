@@ -1,0 +1,27 @@
+# syntax=docker/sandbox-kit:3
+#
+# The kit people run: the Hermes + Signal workload plus Docker's inference mixin,
+# published as one reference. Hermes then uses Docker AI Models, and the sandbox
+# holds none of the user's own provider keys. (A set is how a workload and a mixin
+# are shared as one thing, e.g. for the web console.)
+schemaVersion: "3"
+kind: set
+displayName: Hermes Agent (Signal)
+description: >-
+  Hermes Agent you can text on Signal, with Docker AI Models. Hermes, signal-cli
+  and Chromium run in separate locked-down containers; Hermes updates itself.
+version: "2.0.0"
+licenses: [MIT]
+sourceUrl: https://github.com/mcavage/hermes-signal
+iconUrl: https://raw.githubusercontent.com/mcavage/hermes-signal/main/assets/icon.png
+
+args:
+  workload:
+    default: docker.io/mcavage/hermes-signal-workload:latest
+    pattern: '^[a-z0-9][a-z0-9._/:@-]*$'
+    description: The workload kit this set is built on
+    buildArg: WORKLOAD
+
+kits:
+  - ref: ${{ kit.args.workload }}
+  - ref: docker.io/docker/inference:0.1.8

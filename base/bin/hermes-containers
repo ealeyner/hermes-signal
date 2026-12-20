@@ -1,5 +1,5 @@
 #!/bin/bash
-# Admin plane for isolation=containers.
+# Admin plane for the three containers.
 #
 # The sandbox itself becomes a thin launcher that owns the Docker socket. The
 # agent never runs here. It runs in two hardened containers started from this
@@ -143,20 +143,17 @@ create_browser() {
 create_hermes() {
   local img="$1" flags=() extra=() v; mapfile -t flags < <(common_flags)
   [ -d "$WORKSPACE" ] && extra+=(-v "$WORKSPACE:$WORKSPACE" -w "$WORKSPACE")
-  [ -d "$HOME/.claude" ] && extra+=(-v "$HOME/.claude:$HOME/.claude:ro")
   [ -d /usr/share/docker-managed ] && extra+=(-v /usr/share/docker-managed:/usr/share/docker-managed:ro)
   [ -f "$HOME/AGENTS.md" ] && extra+=(-v "$HOME/AGENTS.md:$HOME/AGENTS.md:ro")
   mapfile -t -O "${#extra[@]}" extra < <(pass_env \
-    HERMES_KIT_PROVIDER HERMES_KIT_MODEL HERMES_KIT_AUTOUPDATE HERMES_KIT_SKILLS_REPO HERMES_KIT_SKILLS_REF \
-    SBX_CRED_ANTHROPIC_MODE SBX_CRED_OPENAI_MODE SBX_CRED_OPENROUTER_MODE SBX_AGENT \
-    ANTHROPIC_API_KEY OPENAI_API_KEY OPENROUTER_API_KEY)
+    HERMES_KIT_AUTOUPDATE HERMES_KIT_SKILLS_REPO HERMES_KIT_SKILLS_REF)
   docker create --name "$HS_HERMES_CTR" "${flags[@]}" \
     --hostname hermes --network-alias hermes \
     --user 1000:1000 --pids-limit 2048 --shm-size 512m \
     -e AGENT_BROWSER_ARGS=--no-sandbox,--disable-dev-shm-usage \
     --tmpfs /tmp:rw,exec,nosuid,size=1g \
     -e HERMES_SIGNAL_ROLE=hermes-container -e HOME="$HOME" -e HERMES_HOME="$HERMES_HOME" \
-    -e HS_CRED_ENV=/tmp/credential-auth.env -e SIGNAL_HTTP_URL=http://signal:8080 \
+    -e SIGNAL_HTTP_URL=http://signal:8080 \
     -e "BROWSER_CDP_URL=http://$HS_BROWSER_IP:9222" \
     -v "$HERMES_HOME:$HERMES_HOME" \
     -v hs-cache:"$HOME/.cache" -v hs-local:"$HOME/.local" -v hs-config:"$HOME/.config" \
@@ -188,7 +185,7 @@ lock_up() {
   fi
 }
 unlock_all() { exec 8>&- 9>&-; }
-MARKER=/var/lib/hermes-signal/signal-cli/.containers-started   # survives re-creating the sandbox with a retained ~/.hermes volume; the agent cannot reach it
+MARKER="$HS_DIRTY_MARKER"
 
 cmd_up() {
   local img; img="$(image)"
@@ -201,9 +198,9 @@ cmd_up() {
   ensure_network
   apply_firewall
   as_root install -d -m 0755 /var/lib/hermes-signal
+  # The Signal identity keys live on the sandbox's own disk, not a volume: they go
+  # when the sandbox does.
   as_root install -d -o 1001 -g 1001 -m 0700 "$SIGNAL_DIR"
-  as_root chown 1001:1001 "$SIGNAL_DIR"
-  as_root chmod 0700 "$SIGNAL_DIR"
   # Create bind sources as the agent user: Docker would create missing ones as root.
   mkdir -p "$HERMES_HOME/logs" "$HERMES_HOME/tools"
   exec 9>/tmp/hermes-containers.lock; flock 9

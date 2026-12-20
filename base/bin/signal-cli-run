@@ -1,26 +1,16 @@
 #!/bin/bash
-# Run signal-cli with this kit's conventions:
-#   * account data lives on the persistent Hermes volume, not ~/.local/share
-#   * a signal-cli installed by `hermes-signal update-cli` (on the volume) wins
-#     over the one baked into the image, so it can be refreshed without a
-#     rebuild (signal-cli releases older than ~2 months may stop working)
-#   * the JVM is pointed at the sandbox egress proxy explicitly
+# Run signal-cli with this kit's conventions (inside the signal container):
+#   * account data in $HS_SIGNAL_DATA (the container's own data directory)
+#   * the JVM pointed at the sandbox egress proxy explicitly
 set -euo pipefail
 
-HERMES_HOME="${HERMES_HOME:-/home/agent/.hermes}"
-HS_SIGNAL_DATA="${HS_SIGNAL_DATA:-$HERMES_HOME/signal-cli}"
+HS_SIGNAL_DATA="${HS_SIGNAL_DATA:-/data/signal-cli}"
+SIGNAL_CLI=/opt/signal-cli/bin/signal-cli
 
-if [ -x "$HERMES_HOME/opt/signal-cli/current/bin/signal-cli" ]; then
-  SIGNAL_CLI="$HERMES_HOME/opt/signal-cli/current/bin/signal-cli"
-else
-  SIGNAL_CLI=/opt/signal-cli/bin/signal-cli
-fi
-
-# The sandbox sets JAVA_TOOL_OPTIONS with proxy properties in most images, but
-# not every launch path inherits it (startup hooks get a reduced env). Derive
-# the JVM proxy settings from HTTPS_PROXY when they're missing. Signal's own
-# hosts use a private CA that signal-cli pins; the sandbox proxy tunnels them
-# untouched (CONNECT), so no CA changes are needed.
+# signal-cli (Java) ignores the proxy environment variables, so derive the JVM
+# proxy settings from HTTPS_PROXY when JAVA_TOOL_OPTIONS doesn't carry them.
+# Signal's own hosts use a private CA that signal-cli pins; the sandbox proxy
+# tunnels them untouched (CONNECT), so no CA changes are needed.
 proxy="${HTTPS_PROXY:-${https_proxy:-}}"
 if [ -n "$proxy" ] && [[ "${JAVA_TOOL_OPTIONS:-}" != *https.proxyHost* ]]; then
   hp="${proxy#*://}"; hp="${hp%%/*}"; hp="${hp##*@}"

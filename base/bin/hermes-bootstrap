@@ -31,7 +31,13 @@ exec 9>"$HERMES_HOME/.kit-bootstrap.lock"
 flock 9
 
 if hermes_installed; then
-  echo "Hermes already installed: $("$HERMES_REAL_BIN" --version 2>/dev/null | head -n1)"
+  # A volume that already holds Hermes (kept across re-creating the sandbox)
+  # may have been written by the agent. Record that, so the admin plane never
+  # executes anything from it; and don't run it here either.
+  if [ "$HS_ROLE" = sandbox ]; then
+    sudo -n install -d -m 0755 "$(dirname "$HS_DIRTY_MARKER")" && sudo -n install -m 0644 /dev/null "$HS_DIRTY_MARKER"
+  fi
+  echo "Hermes already installed in $HERMES_HOME"
   exit 0
 fi
 

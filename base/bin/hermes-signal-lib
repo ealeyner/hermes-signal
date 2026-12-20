@@ -2,32 +2,30 @@
 # shellcheck shell=bash
 
 HERMES_HOME="${HERMES_HOME:-/home/agent/.hermes}"
-HS_SIGNAL_DATA="${HS_SIGNAL_DATA:-$HERMES_HOME/signal-cli}"
 HERMES_ENV_FILE="$HERMES_HOME/.env"
+# signal-cli's data directory: only meaningful inside the signal container.
+# (Not named SIGNAL_CLI_CONFIG: signal-cli itself reads that for its settings file.)
+HS_SIGNAL_DATA="${HS_SIGNAL_DATA:-/data/signal-cli}"
 # Debian supervisor imports pkg_resources and warns on every invocation.
 export PYTHONWARNINGS="${PYTHONWARNINGS:+$PYTHONWARNINGS,}ignore::UserWarning"
-SUPERVISOR_CONF=/etc/hermes-signal/supervisord.conf
+SUPERVISOR_CONF=/etc/hermes-signal/supervisord-hermes.conf
 
 # Who is running this script:
-#   sandbox          the sandbox itself (the admin plane; `sbx exec`, kit hooks, the session launcher)
-#   hermes-container the agent's container (isolation=containers)
-#   signal-container the signal-cli container (isolation=containers)
+#   sandbox           the sandbox itself: the admin plane (kit hooks, `sbx exec` shell,
+#                     the `hermes` launcher). It owns the Docker socket and must never
+#                     execute anything the agent can write (~/.hermes, the workspace).
+#   hermes-container  the agent's container
+#   signal-container  the signal-cli container
+#   browser-container Chromium
 HS_ROLE="${HERMES_SIGNAL_ROLE:-sandbox}"
-[ "$HS_ROLE" = hermes-container ] && SUPERVISOR_CONF=/etc/hermes-signal/supervisord-hermes.conf
-# Written by the kit's install hook from the `isolation` arg: none | containers.
-isolation() {
-  if [ "$HS_ROLE" != sandbox ]; then echo containers; return; fi
-  cat /etc/hermes-signal/isolation 2>/dev/null || echo none
-}
-in_containers() { [ "$(isolation)" = containers ]; }
-# Where hermes-cred-resolve writes its env fix-ups. In container mode this is
-# container-local: the admin plane must never source files from the volume the
-# agent can write.
-HS_CRED_ENV="${HS_CRED_ENV:-$HERMES_HOME/credential-auth.env}"
+
 HS_SIGNAL_CTR=hs-signal
 HS_HERMES_CTR=hs-hermes
 HS_BROWSER_CTR=hs-browser
 HS_BROWSER_IP=172.30.0.12
+# Set once the agent has been able to write ~/.hermes: from then on the admin
+# plane runs nothing from it. On the sandbox's own disk, so it goes with the box.
+HS_DIRTY_MARKER=/var/lib/hermes-signal/containers-started
 # Stable path inside the volume, written by Hermes's installer and kept by
 # `hermes update`. ~/.local/bin/hermes is a two-line wrapper around it.
 HERMES_REAL_BIN="$HERMES_HOME/hermes-agent/.hermes/bin/hermes"
@@ -57,16 +55,7 @@ env_set() {
   mv "$tmp" "$HERMES_ENV_FILE"
 }
 
-# True when signal-cli has local data for ACCOUNT.
-signal_linked() {
-  local acct="$1" f="$HS_SIGNAL_DATA/data/accounts.json"
-  [ -f "$f" ] && grep -qF "\"$acct\"" "$f"
-}
-
 hermes_installed() { [ -x "$HERMES_REAL_BIN" ]; }
 
-supervisor_running() {
-  supervisorctl -c "$SUPERVISOR_CONF" pid >/dev/null 2>&1
-}
-
+supervisor_running() { supervisorctl -c "$SUPERVISOR_CONF" pid >/dev/null 2>&1; }
 sctl() { supervisorctl -c "$SUPERVISOR_CONF" "$@"; }

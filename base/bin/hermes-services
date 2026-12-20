@@ -1,59 +1,22 @@
 #!/bin/bash
-# Start/inspect the supervisord instance that owns signal-cli and the Hermes
-# gateway. `start` is idempotent and safe to run on every container start
-# (it's the kit's startup hook).
+# The kit's startup hook: start/inspect the three containers (hermes, signal-cli,
+# browser). `start` is idempotent and returns immediately.
 set -uo pipefail
 . /opt/hermes-signal/bin/hermes-signal-lib
 export HOME="${HOME:-/home/agent}"
 
-# isolation=containers: the containers are the services.
-if [ "$HS_ROLE" = sandbox ] && in_containers; then
-  case "${1:-status}" in
-    start)
-      # The first start pulls a ~6 GB image (minutes), longer than a cloud
-      # sandbox allows its startup hooks, so detach; the launcher waits for it.
-      setsid -f /opt/hermes-signal/bin/hermes-containers up >>/tmp/hermes-containers.log 2>&1 </dev/null
-      echo "starting the containers in the background (log: /tmp/hermes-containers.log)"
-      exit 0 ;;
-    stop)   exec /opt/hermes-signal/bin/hermes-containers down ;;
-    *)      exec /opt/hermes-signal/bin/hermes-containers status ;;
-  esac
+if [ "$HS_ROLE" != sandbox ]; then
+  [ "${1:-status}" = start ] && exit 0   # supervisord is PID 1's child in the Hermes container
+  exec supervisorctl -c "$SUPERVISOR_CONF" status
 fi
-# Inside the hermes container supervisord is PID 1 and already running.
-[ "$HS_ROLE" = hermes-container ] && [ "${1:-}" = start ] && exit 0
 
 case "${1:-status}" in
   start)
-    /opt/hermes-signal/bin/hermes-cred-resolve || echo "hermes-services: credential resolve failed (continuing)" >&2
-    if supervisor_running; then
-      echo "supervisord already running"
-      exit 0
-    fi
-    mkdir -p "$HERMES_HOME/logs/supervisor"
-    rm -f /tmp/hermes-signal-supervisor.sock
-    # Lifecycle hooks see only the env they declare (not the image's ENV), and
-    # supervisord's children inherit this process. Without the CA bundle,
-    # Python and Node don't trust the sandbox proxy CA and every proxied model
-    # call or `hermes update` fails TLS verification.
-    export SSL_CERT_FILE="${SSL_CERT_FILE:-/etc/ssl/certs/ca-certificates.crt}"
-    export REQUESTS_CA_BUNDLE="${REQUESTS_CA_BUNDLE:-$SSL_CERT_FILE}"
-    export CURL_CA_BUNDLE="${CURL_CA_BUNDLE:-$SSL_CERT_FILE}"
-    export NODE_EXTRA_CA_CERTS="${NODE_EXTRA_CA_CERTS:-$SSL_CERT_FILE}"
-    export SIGNAL_HTTP_URL="${SIGNAL_HTTP_URL:-http://127.0.0.1:8080}"
-    supervisord -c "$SUPERVISOR_CONF"
-    for _ in $(seq 1 20); do supervisor_running && break; sleep 0.5; done
-    supervisor_running && echo "supervisord started" || { echo "supervisord failed to start" >&2; exit 1; }
-    ;;
-  stop)
-    if supervisor_running; then sctl shutdown; else echo "supervisord not running"; fi
-    ;;
-  status)
-    if supervisor_running; then
-      sctl status   # exits 3 when any program isn't RUNNING (e.g. parked signal-cli)
-      exit 0
-    fi
-    echo "supervisord not running (start with: hermes-services start)"; exit 3
-    ;;
-  *)
-    echo "usage: hermes-services start|stop|status" >&2; exit 2 ;;
+    # The first start pulls an image (minutes), longer than a cloud sandbox
+    # allows its startup hooks, so detach; the launcher waits for it.
+    setsid -f /opt/hermes-signal/bin/hermes-containers up >>/tmp/hermes-containers.log 2>&1 </dev/null
+    echo "starting the containers in the background (log: /tmp/hermes-containers.log)" ;;
+  stop)   exec /opt/hermes-signal/bin/hermes-containers down ;;
+  status) exec /opt/hermes-signal/bin/hermes-containers status ;;
+  *) echo "usage: hermes-services start|stop|status" >&2; exit 2 ;;
 esac

@@ -1,42 +1,30 @@
 #!/bin/bash
-# Kit entrypoint and `hermes` on PATH.
-#  * loads the credential fix-ups (see hermes-cred-resolve)
-#  * routes `hermes gateway start|stop|restart|status|install` to supervisord,
-#    because there is no systemd here and a second hand-started gateway would
-#    fight the supervised one for the platform lock
-#  * otherwise execs the real, self-updating Hermes in the ~/.hermes volume
+# `hermes` on PATH and the kit's entrypoint.
+#  * In the sandbox (admin plane) it attaches your terminal to the Hermes
+#    container; it never executes anything from the agent's volume.
+#  * Inside the Hermes container it routes `hermes gateway start|stop|restart|status`
+#    to supervisord (no systemd here; a second hand-started gateway would fight the
+#    supervised one for the platform lock) and otherwise runs the real,
+#    self-updating Hermes from the ~/.hermes volume.
 set -uo pipefail
 . /opt/hermes-signal/bin/hermes-signal-lib
 
-# isolation=containers: Hermes runs in its own locked-down container. This is
-# the admin plane, which never executes anything from the agent's volume; it
-# just attaches the session to the container.
-if [ "$HS_ROLE" = sandbox ] && in_containers; then
+if [ "$HS_ROLE" = sandbox ]; then
   exec /opt/hermes-signal/bin/hermes-containers run-hermes "$@"
 fi
 
-[ -f "$HS_CRED_ENV" ] && . "$HS_CRED_ENV"
-
 if ! hermes_installed; then
-  echo "Hermes isn't installed in $HERMES_HOME yet."
-  if [ -t 0 ]; then
-    echo "Running the installer now (log: $HERMES_HOME/logs/kit-bootstrap.log)..."
-    /opt/hermes-signal/bin/hermes-bootstrap || exit 1
-    hermes-services start >/dev/null 2>&1 || true
-  else
-    echo "Run: hermes-bootstrap" >&2
-    exit 1
-  fi
+  echo "Hermes isn't installed in $HERMES_HOME yet (log: $HERMES_HOME/logs/kit-bootstrap.log)." >&2
+  exit 1
 fi
 
 if [ "${1:-}" = "gateway" ]; then
   case "${2:-}" in
     start|stop|restart|status)
-      hermes-services start >/dev/null 2>&1 || true
       exec supervisorctl -c "$SUPERVISOR_CONF" "$2" hermes-gateway ;;
     install|uninstall)
-      echo "No systemd in this sandbox; the gateway is already supervised by supervisord."
-      echo "Use: hermes gateway start|stop|restart|status   or   hermes-signal status"
+      echo "No systemd here; the gateway is already supervised."
+      echo "Use: hermes gateway start|stop|restart|status"
       exit 0 ;;
   esac
 fi

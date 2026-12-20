@@ -1,5 +1,5 @@
 #!/bin/bash
-# PID 1 child of the browser container (isolation=containers): Hermes's Chromium,
+# PID 1 child of the browser container Hermes's Chromium,
 # run with its OWN sandbox on (the seccomp profile allows the namespaces it needs),
 # a throwaway profile in tmpfs, nothing of Hermes's mounted but the browser binaries
 # (read-only), and the DevTools port exposed to the hermes container only.

@@ -4,7 +4,7 @@ ARG BASE_IMAGE=docker.io/mcavage/hermes-signal-base:latest
 ARG RUNTIME_IMAGE=docker.io/mcavage/hermes-signal-base:runtime
 FROM ${BASE_IMAGE}
 ARG RUNTIME_IMAGE
-# isolation=containers starts the signal-cli and Hermes containers from the
+# The three containers (hermes, signal-cli, browser) start from the
 # runtime build of the base (same image minus the Hermes seed, about half the
 # size). CI passes digest-pinned refs for both, so they always match the kit.
 USER root
