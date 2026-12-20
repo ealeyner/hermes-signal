@@ -29,14 +29,12 @@ sbx run --name hermes mcavage/hermes-signal:latest
 
 Add your skills with `--kit-arg hermes-signal.skillsRepo=https://github.com/<you>/skills`. The first start pulls the container image into the sandbox's Docker engine, so give it a few minutes before the first `hermes` attach.
 
-In cloud sandboxes `~/.hermes` and the Signal data live on the sandbox's own disk by default (the `kit storage … is not provisioned for cloud sandboxes` warning is expected): they survive stop and resume, and go when the sandbox is deleted. To make both survive sandbox deletes/recreates while keeping Signal keys isolated from the agent, attach two cloud volumes:
+In cloud sandboxes `~/.hermes` and the Signal data live on the sandbox's own disk by default (the `kit storage … is not provisioned for cloud sandboxes` warning is expected): they survive stop and resume, and go when the sandbox is deleted. Cloud sandboxes allow one managed volume (`-v`); mount it at `/var/lib/hermes-signal` so both `~/.hermes` and the Signal keys persist across sandbox recreates while still staying isolated into separate container bind mounts:
 
 ```bash
-sbx --cloud volume create hermes-home
-sbx --cloud volume create hermes-signal-keys
+sbx --cloud volume create hermes-data
 sbx --cloud run --type included --ttl none --name hermes-24x7 \
-  -v hermes-home:/home/agent/.hermes \
-  -v hermes-signal-keys:/var/lib/hermes-signal/signal-cli \
+  -v hermes-data:/var/lib/hermes-signal \
   mcavage/hermes-signal:latest
 ```
 

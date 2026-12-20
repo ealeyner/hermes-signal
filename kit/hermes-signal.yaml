@@ -163,8 +163,17 @@ capabilities:
     config:
       install:
         # A fresh volume mounts root-owned and hides the image's directory.
+        # If a single cloud volume is attached at /var/lib/hermes-signal, host
+        # both ~/.hermes and signal-cli on it while keeping them separate binds
+        # (so hs-hermes still cannot see signal-cli).
         - command: |
             set -eu
+            if awk '$5 == "/var/lib/hermes-signal" {f=1} END {exit !f}' /proc/self/mountinfo 2>/dev/null; then
+              install -d -o 1000 -g 1000 -m 0700 /var/lib/hermes-signal/hermes
+              install -d -o 1001 -g 1001 -m 0700 /var/lib/hermes-signal/signal-cli
+              awk '$5 == "/home/agent/.hermes" {f=1} END {exit !f}' /proc/self/mountinfo 2>/dev/null \
+                || mount --bind /var/lib/hermes-signal/hermes /home/agent/.hermes
+            fi
             chown 1000:1000 /home/agent/.hermes
             chmod 0700 /home/agent/.hermes
           user: "0"
@@ -184,6 +193,18 @@ capabilities:
           env: [HOME, HERMES_HOME, HERMES_KIT_CHANNEL, HERMES_KIT_BROWSER, SSL_CERT_FILE, REQUESTS_CA_BUNDLE, HTTPS_PROXY, HTTP_PROXY, NO_PROXY, https_proxy, http_proxy, no_proxy]
           description: Install Hermes into ~/.hermes (first create only)
       startup:
+        # Re-establish the ~/.hermes bind mount after reboot when a cloud volume
+        # is attached at /var/lib/hermes-signal.
+        - command: |
+            set -eu
+            if awk '$5 == "/var/lib/hermes-signal" {f=1} END {exit !f}' /proc/self/mountinfo 2>/dev/null; then
+              install -d -o 1000 -g 1000 -m 0700 /var/lib/hermes-signal/hermes
+              install -d -o 1001 -g 1001 -m 0700 /var/lib/hermes-signal/signal-cli
+              awk '$5 == "/home/agent/.hermes" {f=1} END {exit !f}' /proc/self/mountinfo 2>/dev/null \
+                || mount --bind /var/lib/hermes-signal/hermes /home/agent/.hermes
+            fi
+          user: "0"
+          description: Bind-mount ~/.hermes onto the cloud volume if present
         # Starts the three containers in the background (the first start pulls
         # an image, which can outlast a cloud sandbox's startup deadline) and
         # returns; the `hermes` launcher waits for them. Idempotent.

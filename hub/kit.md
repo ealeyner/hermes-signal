@@ -26,15 +26,13 @@ Cloud sandbox: `sbx --cloud run mcavage/hermes-signal:latest`. Web console: **Ne
 ### Run it 24/7 (sbx+)
 
 ```bash
-sbx --cloud volume create hermes-home
-sbx --cloud volume create hermes-signal-keys
+sbx --cloud volume create hermes-data
 sbx --cloud run --type included --ttl none --name hermes-24x7 \
-  -v hermes-home:/home/agent/.hermes \
-  -v hermes-signal-keys:/var/lib/hermes-signal/signal-cli \
+  -v hermes-data:/var/lib/hermes-signal \
   mcavage/hermes-signal:latest
 ```
 
-`--type included` uses the 2 GB cloud sandbox included with your sbx+ plan and `--ttl none` removes the deadline (your account has to allow that). Mounting the two cloud volumes keeps your Hermes state and Signal keys across sandbox recreates while still isolating Signal keys from the agent (always `sbx --cloud stop` before deleting so the volumes snapshot cleanly; `hermes-signal backup` / `restore` also creates a portable ~10–15 MB archive of state + Signal keys). `sbx` warns about kit storage; that's expected.
+`--type included` uses the 2 GB cloud sandbox included with your sbx+ plan and `--ttl none` removes the deadline (your account has to allow that). Mounting one cloud volume at `/var/lib/hermes-signal` persists both `~/.hermes` and the Signal keys across sandbox recreates while still isolating them into separate container bind mounts (always `sbx --cloud stop` before deleting so the volume snapshots cleanly; `hermes-signal backup` / `restore` also creates a portable ~10–15 MB archive of state + Signal keys). `sbx` warns about kit storage; that's expected.
 
 ### Link Signal (once, inside the sandbox)
 
