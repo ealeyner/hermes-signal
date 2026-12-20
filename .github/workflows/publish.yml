@@ -11,8 +11,10 @@ name: publish
 # base/bin/hermes-autoupdate). This workflow refuses to publish if the newest
 # Hermes breaks the kit.
 #
-# Publishes three Docker Hub repos: hermes-signal-base (images), hermes-signal-workload
-# (the workload kit) and hermes-signal (a kit set: workload + docker/inference), the one to run.
+# Publishes four Docker Hub repos: hermes-signal-base (the workload image), hermes-signal-runtime
+# (the three container images: hermes, signal, browser, each on a Docker Hardened Images base),
+# hermes-signal-workload (the workload kit) and hermes-signal (a kit set: workload + docker/inference),
+# the one to run.
 #
 # Setup (repo Settings > Secrets and variables > Actions):
 #   secret   DOCKERHUB_USERNAME   Docker Hub user that owns the repos
@@ -49,26 +51,40 @@ env:
   NS: ${{ vars.DOCKERHUB_NAMESPACE || secrets.DOCKERHUB_USERNAME }}
   HERMES_REPO: NousResearch/hermes-agent
   SBX_SHELL: docker.io/sbx/shell:latest
+  # Docker Hardened Images bases for the three containers (free; dhi.io needs a Docker login).
+  DHI_DEBIAN: dhi.io/debian-base:trixie-dev
+  DHI_JAVA: dhi.io/eclipse-temurin:25-jdk-dev
+  DHI_TOOLS: dhi.io/python:3.14-debian13-dev
 
 jobs:
   prepare:
     runs-on: ubuntu-24.04
+    env:
+      HAVE_TOKEN: ${{ secrets.DOCKERHUB_TOKEN != '' }}
     outputs:
       publish: ${{ steps.plan.outputs.publish }}
       hermes: ${{ steps.plan.outputs.hermes }}
       shell_digest: ${{ steps.plan.outputs.shell_digest }}
+      debian_digest: ${{ steps.plan.outputs.debian_digest }}
+      java_digest: ${{ steps.plan.outputs.java_digest }}
+      tools_digest: ${{ steps.plan.outputs.tools_digest }}
       fp: ${{ steps.plan.outputs.fp }}
       date: ${{ steps.plan.outputs.date }}
       kit_version: ${{ steps.plan.outputs.kit_version }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        if: env.HAVE_TOKEN == 'true'
+        with:
+          registry: dhi.io
+          username: ${{ secrets.DOCKERHUB_USERNAME }}
+          password: ${{ secrets.DOCKERHUB_TOKEN }}
 
       - name: Plan
         id: plan
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
-          HAVE_TOKEN: ${{ secrets.DOCKERHUB_TOKEN != '' }}
           FORCE: ${{ inputs.force }}
         run: |
           set -euo pipefail
@@ -80,19 +96,22 @@ jobs:
 
           hermes="$(gh api "repos/$HERMES_REPO/releases/latest" --jq .tag_name)"
           shell_digest="$(docker buildx imagetools inspect "$SBX_SHELL" --format '{{.Manifest.Digest}}')"
+          debian_digest="$(docker buildx imagetools inspect "$DHI_DEBIAN" --format '{{.Manifest.Digest}}')"
+          java_digest="$(docker buildx imagetools inspect "$DHI_JAVA" --format '{{.Manifest.Digest}}')"
+          tools_digest="$(docker buildx imagetools inspect "$DHI_TOOLS" --format '{{.Manifest.Digest}}')"
           kit_version="$(sed -n 's/^version: *"\{0,1\}\([0-9][^"]*\)"\{0,1\} *$/\1/p' kit/hermes-signal.yaml | head -n1)"
 
           # Everything that determines the published bytes or the verdict of the smoke test.
           fp="$({
-            echo "$shell_digest"; echo "$hermes"
-            git ls-files base kit kit-set scripts/smoke.sh scripts/smoke-in-container.sh | LC_ALL=C sort | xargs sha256sum
+            echo "$shell_digest"; echo "$debian_digest"; echo "$java_digest"; echo "$tools_digest"; echo "$hermes"
+            git ls-files base kit kit-set scripts/smoke.sh | LC_ALL=C sort | xargs sha256sum
           } | sha256sum | cut -c1-12)"
 
           # signal-cli older than ~2 months can stop working against Signal's servers.
-          pinned="$(sed -n 's/^ARG SIGNAL_CLI_VERSION=//p' base/Dockerfile)"
+          pinned="$(sed -n 's/^ARG SIGNAL_CLI_VERSION=//p' base/Dockerfile.signal)"
           latest="$(gh api repos/AsamK/signal-cli/releases/latest --jq '.tag_name | ltrimstr("v")')"
           if [ "$pinned" != "$latest" ]; then
-            echo "::warning title=signal-cli is behind::base/Dockerfile pins $pinned, latest is $latest. Bump SIGNAL_CLI_VERSION, SIGNAL_CLI_SHA256, LIBSIGNAL_VERSION and LIBSIGNAL_ARM64_SHA256."
+            echo "::warning title=signal-cli is behind::base/Dockerfile.signal pins $pinned, latest is $latest. Bump SIGNAL_CLI_VERSION, SIGNAL_CLI_SHA256, LIBSIGNAL_VERSION and LIBSIGNAL_ARM64_SHA256."
           fi
 
           publish=true
@@ -105,6 +124,9 @@ jobs:
             echo "publish=$publish"
             echo "hermes=$hermes"
             echo "shell_digest=$shell_digest"
+            echo "debian_digest=$debian_digest"
+            echo "java_digest=$java_digest"
+            echo "tools_digest=$tools_digest"
             echo "fp=$fp"
             echo "date=$(date -u +%Y%m%d)"
             echo "kit_version=$kit_version"
@@ -121,6 +143,13 @@ jobs:
           - { arch: arm64, runner: ubuntu-24.04-arm }
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 60
+    env:
+      SHELL_DIGEST: ${{ needs.prepare.outputs.shell_digest }}
+      DEBIAN_DIGEST: ${{ needs.prepare.outputs.debian_digest }}
+      JAVA_DIGEST: ${{ needs.prepare.outputs.java_digest }}
+      TOOLS_DIGEST: ${{ needs.prepare.outputs.tools_digest }}
+      HERMES: ${{ needs.prepare.outputs.hermes }}
+      FP: ${{ needs.prepare.outputs.fp }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
@@ -128,49 +157,45 @@ jobs:
         with:
           username: ${{ secrets.DOCKERHUB_USERNAME }}
           password: ${{ secrets.DOCKERHUB_TOKEN }}
+      - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: dhi.io
+          username: ${{ secrets.DOCKERHUB_USERNAME }}
+          password: ${{ secrets.DOCKERHUB_TOKEN }}
 
-      - name: Build base (${{ matrix.arch }}) on pinned sbx/shell
-        env:
-          SHELL_DIGEST: ${{ needs.prepare.outputs.shell_digest }}
-          HERMES: ${{ needs.prepare.outputs.hermes }}
+      - name: Build the four images (${{ matrix.arch }})
         run: |
-          docker buildx build base/ \
-            --platform "linux/${{ matrix.arch }}" \
-            --build-arg "BASE_IMAGE=${SBX_SHELL%:*}@${SHELL_DIGEST}" \
-            --build-arg "HERMES_RELEASE=${HERMES}" \
-            --cache-from "type=registry,ref=docker.io/$NS/hermes-signal-base:buildcache-${{ matrix.arch }}" \
-            --cache-to "type=registry,ref=docker.io/$NS/hermes-signal-base:buildcache-${{ matrix.arch }},mode=max,image-manifest=true,oci-mediatypes=true,ignore-error=true" \
-            --label "org.opencontainers.image.source=https://github.com/${{ github.repository }}" \
-            --label "org.opencontainers.image.revision=${{ github.sha }}" \
-            --label "io.github.mcavage.hermes-signal.tested-hermes=${HERMES}" \
-            --load -t base-under-test
+          labels=(--label "org.opencontainers.image.source=https://github.com/${{ github.repository }}"
+                  --label "org.opencontainers.image.revision=${{ github.sha }}"
+                  --label "io.github.mcavage.hermes-signal.tested-hermes=${HERMES}")
+          plat="linux/${{ matrix.arch }}"
+          cache="docker.io/$NS/hermes-signal-base:buildcache-${{ matrix.arch }}"
+          # workload: sbx/shell + admin scripts + the Hermes seed (the slow one, so cached)
+          docker buildx build base/ --platform "$plat" "${labels[@]}" \
+            --build-arg "BASE_IMAGE=${SBX_SHELL%:*}@${SHELL_DIGEST}" --build-arg "HERMES_RELEASE=${HERMES}" \
+            --cache-from "type=registry,ref=$cache" \
+            --cache-to "type=registry,ref=$cache,mode=max,image-manifest=true,oci-mediatypes=true,ignore-error=true" \
+            --load -t workload-under-test
+          # the three containers, each on its own Docker Hardened Images base (pinned by digest)
+          docker buildx build base/ -f base/Dockerfile.hermes --platform "$plat" "${labels[@]}" \
+            --build-arg "BASE=${DHI_DEBIAN%:*}@${DEBIAN_DIGEST}" --load -t hermes-under-test
+          docker buildx build base/ -f base/Dockerfile.browser --platform "$plat" "${labels[@]}" \
+            --build-arg "BASE=${DHI_DEBIAN%:*}@${DEBIAN_DIGEST}" --load -t browser-under-test
+          docker buildx build base/ -f base/Dockerfile.signal --platform "$plat" "${labels[@]}" \
+            --build-arg "JAVA_IMAGE=${DHI_JAVA%:*}@${JAVA_DIGEST}" --build-arg "TOOLS_IMAGE=${DHI_TOOLS%:*}@${TOOLS_DIGEST}" \
+            --load -t signal-under-test
 
-      - name: Smoke test (signal-cli, Hermes install, supervisord)
-        env:
-          HERMES: ${{ needs.prepare.outputs.hermes }}
-        run: scripts/smoke.sh base-under-test "$HERMES"
-
-      - name: Build the runtime variant (same image without the Hermes seed)
-        env:
-          SHELL_DIGEST: ${{ needs.prepare.outputs.shell_digest }}
-        run: |
-          docker buildx build base/ --target runtime \
-            --platform "linux/${{ matrix.arch }}" \
-            --cache-from "type=registry,ref=docker.io/$NS/hermes-signal-base:buildcache-${{ matrix.arch }}" \
-            --build-arg "BASE_IMAGE=${SBX_SHELL%:*}@${SHELL_DIGEST}" \
-            --label "org.opencontainers.image.source=https://github.com/${{ github.repository }}" \
-            --label "org.opencontainers.image.revision=${{ github.sha }}" \
-            --load -t runtime-under-test
+      - name: Smoke test (seed + hermes + signal-cli + browser)
+        run: scripts/smoke.sh workload-under-test hermes-under-test signal-under-test browser-under-test "$HERMES"
 
       - name: Push per-arch images
-        env:
-          FP: ${{ needs.prepare.outputs.fp }}
         run: |
-          repo="docker.io/$NS/hermes-signal-base"
-          docker tag base-under-test "$repo:ci-$FP-${{ matrix.arch }}"
-          docker tag runtime-under-test "$repo:ci-$FP-runtime-${{ matrix.arch }}"
-          docker push "$repo:ci-$FP-${{ matrix.arch }}"
-          docker push "$repo:ci-$FP-runtime-${{ matrix.arch }}"
+          arch="${{ matrix.arch }}"
+          push() { docker tag "$1" "$2"; docker push "$2"; }
+          push workload-under-test "docker.io/$NS/hermes-signal-base:ci-$FP-$arch"
+          for role in hermes signal browser; do
+            push "$role-under-test" "docker.io/$NS/hermes-signal-runtime:ci-$FP-$role-$arch"
+          done
 
   publish:
     needs: [prepare, base]
@@ -192,21 +217,21 @@ jobs:
         with:
           version: v3.0.0-m.14
 
-      - name: Publish multi-arch base image
+      - name: Publish multi-arch images
         id: base
         run: |
           set -euo pipefail
+          digest_of() { docker buildx imagetools inspect "$1" --format '{{.Manifest.Digest}}'; }
           repo="docker.io/$NS/hermes-signal-base"
-          docker buildx imagetools create \
-            -t "$repo:latest" -t "$repo:$DATE" -t "$repo:fp-$FP" \
+          docker buildx imagetools create -t "$repo:latest" -t "$repo:$DATE" -t "$repo:fp-$FP" \
             "$repo:ci-$FP-amd64" "$repo:ci-$FP-arm64"
-          digest="$(docker buildx imagetools inspect "$repo:fp-$FP" --format '{{.Manifest.Digest}}')"
-          echo "ref=$repo@$digest" >> "$GITHUB_OUTPUT"
-          docker buildx imagetools create \
-            -t "$repo:runtime" -t "$repo:runtime-$DATE" -t "$repo:runtime-fp-$FP" \
-            "$repo:ci-$FP-runtime-amd64" "$repo:ci-$FP-runtime-arm64"
-          digest="$(docker buildx imagetools inspect "$repo:runtime-fp-$FP" --format '{{.Manifest.Digest}}')"
-          echo "runtime_ref=$repo@$digest" >> "$GITHUB_OUTPUT"
+          echo "ref=$repo@$(digest_of "$repo:fp-$FP")" >> "$GITHUB_OUTPUT"
+          rt="docker.io/$NS/hermes-signal-runtime"
+          for role in hermes signal browser; do
+            docker buildx imagetools create -t "$rt:$role" -t "$rt:$role-$DATE" -t "$rt:$role-fp-$FP" \
+              "$rt:ci-$FP-$role-amd64" "$rt:ci-$FP-$role-arm64"
+            echo "${role}_ref=$rt@$(digest_of "$rt:$role-fp-$FP")" >> "$GITHUB_OUTPUT"
+          done
 
       - name: Build and push the kit on that exact base
         id: kit
@@ -215,7 +240,9 @@ jobs:
           repo="docker.io/$NS/hermes-signal-workload"
           docker buildx build kit/ -f kit/hermes-signal.yaml \
             --build-arg "base=${{ steps.base.outputs.ref }}" \
-            --build-arg "runtime=${{ steps.base.outputs.runtime_ref }}" \
+            --build-arg "hermesImage=${{ steps.base.outputs.hermes_ref }}" \
+            --build-arg "signalImage=${{ steps.base.outputs.signal_ref }}" \
+            --build-arg "browserImage=${{ steps.base.outputs.browser_ref }}" \
             --platform linux/amd64,linux/arm64 \
             --provenance=mode=min \
             -t "$repo:latest" -t "$repo:$DATE" -t "$repo:fp-$FP" -t "$repo:$KIT_VERSION" \
@@ -251,8 +278,8 @@ jobs:
             echo "### Published"
             echo
             echo "- Hermes release tested against: \`$HERMES\`"
-            echo "- Base: \`${{ steps.base.outputs.ref }}\`"
-            echo "- Runtime (isolation=containers): \`${{ steps.base.outputs.runtime_ref }}\`"
+            echo "- Workload image: \`${{ steps.base.outputs.ref }}\`"
+            echo "- Containers: hermes \`${{ steps.base.outputs.hermes_ref }}\`, signal \`${{ steps.base.outputs.signal_ref }}\`, browser \`${{ steps.base.outputs.browser_ref }}\`"
             echo "- Workload kit: \`${{ steps.kit.outputs.ref }}\`"
             echo "- Kit to run: \`${{ steps.set.outputs.ref }}\` (tags: latest, $DATE, ${{ steps.set.outputs.version }}, fp-$FP)"
             echo

@@ -4,9 +4,9 @@
 # people run is the set in ../kit-set, which adds docker/inference (Docker AI
 # Models) so there are no personal API keys in the sandbox.
 #
-#   image          sbx/shell (Docker Hardened Images) + Java 25 + signal-cli + scripts + a Hermes seed
+#   image          sbx/shell (Docker Hardened Images) + admin scripts + a Hermes seed
 #   ~/.hermes      volume: Hermes (git checkout, owned by the agent), config, sessions, skills
-#   three containers started from the same image (minus the seed): hermes, signal-cli, Chromium
+#   three containers, each from its own Docker Hardened Images based image: hermes, signal-cli, Chromium
 schemaVersion: "3"
 kind: workload
 displayName: Hermes Agent (Signal), workload only
@@ -29,10 +29,18 @@ args:
     enum: ["true", "false"]
     description: Run `hermes update --yes` about every 12 hours inside the sandbox
     env: HERMES_KIT_AUTOUPDATE
-  runtime:
-    default: docker.io/mcavage/hermes-signal-base:runtime
-    description: Image the three containers run from (the base without the Hermes seed). Must be public; the sandbox's Docker engine pulls it anonymously.
-    buildArg: RUNTIME_IMAGE
+  hermesImage:
+    default: docker.io/mcavage/hermes-signal-runtime:hermes
+    description: Image for the Hermes container (a Docker Hardened Images base). Must be public; the sandbox's Docker engine pulls it anonymously.
+    buildArg: HERMES_IMAGE
+  signalImage:
+    default: docker.io/mcavage/hermes-signal-runtime:signal
+    description: Image for the signal-cli container (Docker Hardened Images Java base). Must be public.
+    buildArg: SIGNAL_IMAGE
+  browserImage:
+    default: docker.io/mcavage/hermes-signal-runtime:browser
+    description: Image for the browser container (Docker Hardened Images base + Chromium libraries). Must be public.
+    buildArg: BROWSER_IMAGE
   channel:
     default: stable
     enum: [stable, main]

@@ -10,7 +10,7 @@
 #   hermes-signal doctor                             end-to-end checks, incl. the lockdown
 #   hermes-signal logs [signal|gateway|browser|bootstrap|autoupdate]
 #   hermes-signal restart [signal|gateway|browser|autoupdate|all]
-#   hermes-signal upgrade [image-ref]                pull a newer image and recreate the containers
+#   hermes-signal upgrade                            pull the newest published images and recreate the containers
 #   hermes-signal reset                              forget the local Signal link
 set -uo pipefail
 . /opt/hermes-signal/bin/hermes-signal-lib
@@ -147,7 +147,7 @@ cmd_restart() {
   esac
 }
 
-cmd_upgrade() { exec /opt/hermes-signal/bin/hermes-containers upgrade "$@"; }
+cmd_upgrade() { exec /opt/hermes-signal/bin/hermes-containers upgrade; }
 
 cmd_reset() {
   read -r -p "Forget the local Signal link? (remove the device from the phone's Linked devices too) [y/N] " a

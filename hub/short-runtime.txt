@@ -1,0 +1,1 @@
+The three container images of the hermes-signal kit (Hermes, signal-cli, browser) on DHI bases

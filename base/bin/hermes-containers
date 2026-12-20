@@ -3,7 +3,7 @@
 #
 # The sandbox itself becomes a thin launcher that owns the Docker socket. The
 # agent never runs here. It runs in two hardened containers started from this
-# same image:
+# images (one per role, each built FROM a Docker Hardened Images base):
 #
 #   hs-signal   signal-cli. Owns the Signal identity keys (bind-mounted
 #               directory only it can read). Serves the JSON-RPC/HTTP API to
@@ -28,7 +28,7 @@
 #   hermes-containers run-hermes …  attach a session to Hermes (the `hermes` shim calls this)
 #   hermes-containers status | logs [signal|hermes] | restart [signal|hermes|all]
 #   hermes-containers shell [signal|hermes]   shell in a container
-#   hermes-containers down | check | upgrade [image-ref]
+#   hermes-containers down | check | upgrade
 set -uo pipefail
 . /opt/hermes-signal/bin/hermes-signal-lib
 export HOME="${HOME:-/home/agent}"
@@ -40,11 +40,12 @@ NET=hs-net
 SUBNET=172.30.0.0/24
 SIGNAL_DIR=/var/lib/hermes-signal/signal-cli
 WORKSPACE="${WORKSPACE_DIR:-/home/agent/workspace}"
-IMAGE_FILE=/etc/hermes-signal/image
+IMAGES_FILE="${HS_IMAGES_FILE:-/etc/hermes-signal/images}"   # written when the kit was built: HERMES_IMAGE=, SIGNAL_IMAGE=, BROWSER_IMAGE=
 CA=/etc/ssl/certs/ca-certificates.crt
 
 as_root() { if [ "$(id -u)" = 0 ]; then "$@"; else sudo -n "$@"; fi; }
-image() { [ -n "${HERMES_SIGNAL_IMAGE:-}" ] && { echo "$HERMES_SIGNAL_IMAGE"; return; }; cat "$IMAGE_FILE" 2>/dev/null; }
+# image_ref hermes|signal|browser
+image_ref() { sed -n "s/^$(echo "$1" | tr a-z A-Z)_IMAGE=//p" "$IMAGES_FILE" 2>/dev/null | head -n 1; }
 exists() { docker inspect "$1" >/dev/null 2>&1; }
 running() { [ "$(docker inspect -f '{{.State.Running}}' "$1" 2>/dev/null)" = true ]; }
 say() { echo "hermes-containers: $*" >&2; }
@@ -188,13 +189,17 @@ unlock_all() { exec 8>&- 9>&-; }
 MARKER="$HS_DIRTY_MARKER"
 
 cmd_up() {
-  local img; img="$(image)"
-  [ -n "$img" ] || die "no image reference (expected $IMAGE_FILE, written when the kit was built)"
+  local role himg simg bimg
+  himg="$(image_ref hermes)"; simg="$(image_ref signal)"; bimg="$(image_ref browser)"
+  [ -n "$himg" ] && [ -n "$simg" ] && [ -n "$bimg" ] || die "no image references (expected $IMAGES_FILE, written when the kit was built)"
   wait_engine
-  if ! docker image inspect "$img" >/dev/null 2>&1; then
-    say "pulling $img (first start only) ..."
-    docker pull -q "$img" >/dev/null || die "could not pull $img. A locally built image can't be used here: the sandbox's Docker engine only sees registries. Rebuild the kit against a published base."
-  fi
+  for role in hermes signal browser; do
+    local ref; ref="$(image_ref "$role")"
+    if ! docker image inspect "$ref" >/dev/null 2>&1; then
+      say "pulling the $role image (first start only) ..."
+      docker pull -q "$ref" >/dev/null || die "could not pull $ref. A locally built image can't be used here: the sandbox's Docker engine only sees registries."
+    fi
+  done
   ensure_network
   apply_firewall
   as_root install -d -m 0755 /var/lib/hermes-signal
@@ -205,9 +210,9 @@ cmd_up() {
   mkdir -p "$HERMES_HOME/logs" "$HERMES_HOME/tools"
   exec 9>/tmp/hermes-containers.lock; flock 9
   docker rm -f "$HS_HERMES_CTR" "$HS_BROWSER_CTR" "$HS_SIGNAL_CTR" >/dev/null 2>&1 || true
-  create_signal "$img" || die "could not create the signal container"
-  create_browser "$img" || die "could not create the browser container"
-  create_hermes "$img" || die "could not create the hermes container"
+  create_signal "$simg" || die "could not create the signal container"
+  create_browser "$bimg" || die "could not create the browser container"
+  create_hermes "$himg" || die "could not create the hermes container"
   # From here on the agent's volume is no longer pristine: the admin plane must
   # never run anything from it again (see hermes-python).
   as_root install -m 0644 /dev/null "$MARKER"
@@ -217,7 +222,7 @@ cmd_up() {
   exec 9>&-
   # The engine's store is small; drop images nothing uses any more (old kit versions).
   docker image prune -af >/dev/null 2>&1 || true
-  wait_hermes_ready && echo "containers up: $HS_SIGNAL_CTR, $HS_BROWSER_CTR, $HS_HERMES_CTR ($img)"
+  wait_hermes_ready && echo "containers up: $HS_SIGNAL_CTR, $HS_BROWSER_CTR, $HS_HERMES_CTR"
 }
 
 cmd_ensure() {
@@ -307,25 +312,29 @@ cmd_check() {
 }
 
 cmd_upgrade() {
-  local ref="${1:-}" cur old ns digest
-  cur="$(image)"
-  if [ -z "$ref" ]; then ns="${cur%%@*}"; ns="${ns%:*}"; ref="${ns}:latest"; fi
+  # Re-resolve each role's image to the newest published one, e.g.
+  # docker.io/ns/hermes-signal-runtime@sha256:… -> docker.io/ns/hermes-signal-runtime:hermes
+  local role cur repo ref digest new="" old_ids=""
   wait_engine
-  # The engine's store is small (~10 GB) and the image is ~6 GB uncompressed, so
-  # the old one has to go before the new one comes in. State lives in volumes.
-  old="$(docker image inspect -f '{{.Id}}' "$cur" 2>/dev/null)"
+  for role in hermes signal browser; do
+    cur="$(image_ref "$role")"; repo="${cur%%@*}"; repo="${repo%:*}"
+    old_ids="$old_ids $(docker image inspect -f '{{.Id}}' "$cur" 2>/dev/null)"
+  done
+  # The engine's store is small, so the old images go before the new ones come in.
+  # State lives in volumes and the Signal data directory.
   cmd_down >/dev/null
-  [ -n "$old" ] && docker rmi "$old" >/dev/null 2>&1
-  if ! docker pull -q "$ref" >/dev/null; then
-    say "could not pull $ref; restoring $cur"
-    docker pull -q "$cur" >/dev/null || true
-    HERMES_SIGNAL_IMAGE= cmd_up
-    die "upgrade failed"
-  fi
-  digest="$(docker image inspect -f '{{index .RepoDigests 0}}' "$ref" 2>/dev/null)"
-  printf '%s\n' "${digest:-$ref}" | as_root tee "$IMAGE_FILE" >/dev/null
-  echo "image is now ${digest:-$ref}"
-  HERMES_SIGNAL_IMAGE= cmd_up
+  # shellcheck disable=SC2086
+  docker rmi $old_ids >/dev/null 2>&1 || true
+  for role in hermes signal browser; do
+    cur="$(image_ref "$role")"; repo="${cur%%@*}"; repo="${repo%:*}"
+    ref="$repo:$role"
+    docker pull -q "$ref" >/dev/null || die "could not pull $ref (the sandbox has no images now; re-create it or retry)"
+    digest="$(docker image inspect -f '{{index .RepoDigests 0}}' "$ref" 2>/dev/null)"
+    new="$new$(echo "$role" | tr a-z A-Z)_IMAGE=${digest:-$ref}\n"
+  done
+  printf '%b' "$new" | as_root tee "$IMAGES_FILE" >/dev/null
+  echo "images are now:"; sed 's/^/  /' "$IMAGES_FILE"
+  cmd_up
 }
 
 case "${1:-status}" in
@@ -338,6 +347,6 @@ case "${1:-status}" in
   logs)       shift; cmd_logs "$@" ;;
   shell)      shift; cmd_shell "$@" ;;
   check)      cmd_check ;;
-  upgrade)    shift; lock_up; HS_LOCKED=1; cmd_upgrade "$@" ;;
+  upgrade)    lock_up; HS_LOCKED=1; cmd_upgrade ;;
   *) sed -n '2,/^set -uo/p' "$0" | sed 's/^# \{0,1\}//' | head -n 38; exit 2 ;;
 esac

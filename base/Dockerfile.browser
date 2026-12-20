@@ -1,0 +1,24 @@
+# syntax=docker/dockerfile:1
+#
+# The browser container: a Docker Hardened Images Debian base + the shared
+# libraries Chromium needs (hardened packages where Docker builds them). The
+# Chromium binary itself is the one Hermes installs into its volume; it is
+# mounted read-only. Runs as uid 1000 with a read-only root.
+ARG BASE=dhi.io/debian-base:trixie-dev
+FROM ${BASE}
+USER root
+RUN apt-get update && apt-get install -y --no-install-recommends \
+      bash ca-certificates python3 \
+      libnss3 libnspr4 libatk1.0-0t64 libatk-bridge2.0-0t64 libatspi2.0-0t64 libcups2t64 \
+      libdrm2 libxkbcommon0 libxcomposite1 libxdamage1 libxfixes3 libxrandr2 libgbm1 \
+      libasound2t64 libpango-1.0-0 libcairo2 libglib2.0-0t64 libx11-6 libxext6 libxcb1 \
+      libdbus-1-3 libfontconfig1 fonts-liberation \
+ && rm -rf /var/lib/apt/lists/* \
+ && echo 'agent:x:1000:1000::/home/agent:/bin/bash' >> /etc/passwd \
+ && echo 'agent:x:1000:' >> /etc/group \
+ && install -d -o 1000 -g 1000 /home/agent \
+ && chmod 1777 /tmp
+COPY --chmod=0755 bin/browser-container-entry bin/cdp-forward /opt/hermes-signal/bin/
+ENV HERMES_SIGNAL_ROLE=browser-container
+USER 1000:1000
+ENTRYPOINT ["/opt/hermes-signal/bin/browser-container-entry"]

@@ -1,14 +1,18 @@
 # The kit layer itself stays tiny (web console limit: 64 MiB of kit layers).
-# Everything heavy lives in the base image built from ../base.
+# The workload image (ARG BASE_IMAGE) carries the admin-plane scripts and the Hermes
+# seed; the three containers (hermes, signal-cli, browser) run from their own
+# images, which CI passes as digest-pinned refs so they always match the kit.
 ARG BASE_IMAGE=docker.io/mcavage/hermes-signal-base:latest
-ARG RUNTIME_IMAGE=docker.io/mcavage/hermes-signal-base:runtime
+ARG HERMES_IMAGE=docker.io/mcavage/hermes-signal-runtime:hermes
+ARG SIGNAL_IMAGE=docker.io/mcavage/hermes-signal-runtime:signal
+ARG BROWSER_IMAGE=docker.io/mcavage/hermes-signal-runtime:browser
 FROM ${BASE_IMAGE}
-ARG RUNTIME_IMAGE
-# The three containers (hermes, signal-cli, browser) start from the
-# runtime build of the base (same image minus the Hermes seed, about half the
-# size). CI passes digest-pinned refs for both, so they always match the kit.
+ARG HERMES_IMAGE
+ARG SIGNAL_IMAGE
+ARG BROWSER_IMAGE
 USER root
-RUN mkdir -p /etc/hermes-signal && printf "%s\n" "${RUNTIME_IMAGE}" > /etc/hermes-signal/image
+RUN mkdir -p /etc/hermes-signal \
+ && printf 'HERMES_IMAGE=%s\nSIGNAL_IMAGE=%s\nBROWSER_IMAGE=%s\n' "${HERMES_IMAGE}" "${SIGNAL_IMAGE}" "${BROWSER_IMAGE}" > /etc/hermes-signal/images
 USER agent
 WORKDIR /home/agent/workspace
 ENTRYPOINT ["/opt/hermes-signal/bin/hermes"]

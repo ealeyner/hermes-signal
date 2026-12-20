@@ -65,6 +65,7 @@ Pass with `--kit-arg hermes-signal.<name>=<value>`.
 
 ## Isolation
 
+- Each container has its own image, built on a Docker Hardened Images base ([`mcavage/hermes-signal-runtime`](https://hub.docker.com/r/mcavage/hermes-signal-runtime)).
 - **signal**: owns the keys. **hermes**: the agent (no Docker socket, no root, no capabilities, read-only system files). **browser**: Chromium with its own sandbox on, a throwaway profile, none of Hermes's files.
 - Egress is firewalled to the sandbox proxy only, so the network policy and credential injection apply to all three.
 - It doesn't hide cookies from Hermes (its `browser_cdp` tool can read them), and a compromised agent can still use the Signal API while the sandbox runs. Details in the [README](https://github.com/mcavage/hermes-signal#isolation-hermes-signal-and-the-browser-in-separate-containers).
@@ -93,7 +94,7 @@ Hermes install and update hosts (GitHub, PyPI, npm, Nous, and the package mirror
 ## Links
 
 - Source, issues and docs: **[github.com/mcavage/hermes-signal](https://github.com/mcavage/hermes-signal)**
-- [`mcavage/hermes-signal-workload`](https://hub.docker.com/r/mcavage/hermes-signal-workload) (the workload kit this set is built from) · [`mcavage/hermes-signal-base`](https://hub.docker.com/r/mcavage/hermes-signal-base) (images)
+- [`mcavage/hermes-signal-workload`](https://hub.docker.com/r/mcavage/hermes-signal-workload) (the workload kit this set is built from) · [`mcavage/hermes-signal-base`](https://hub.docker.com/r/mcavage/hermes-signal-base) (workload image) · [`mcavage/hermes-signal-runtime`](https://hub.docker.com/r/mcavage/hermes-signal-runtime) (the three container images)
 - [Hermes Agent docs](https://hermes-agent.nousresearch.com/docs/) · [Docker Sandboxes kits](https://docs.docker.com/ai/sandboxes/customize/) · [signal-cli](https://github.com/AsamK/signal-cli)
 
 *An independent project. Not affiliated with or endorsed by Nous Research, Signal Messenger or Docker. Hermes Agent banner © Nous Research (MIT).*

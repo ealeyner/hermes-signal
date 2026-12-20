@@ -1,1 +1,1 @@
-Base image for the hermes-signal sandbox kit: signal-cli, Java 25, supervisord, Hermes seed
+Workload image under the hermes-signal kit: admin scripts and a Hermes seed on sbx/shell

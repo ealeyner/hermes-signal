@@ -9,7 +9,8 @@ An always-on [Hermes Agent](https://hermes-agent.nousresearch.com/) you can text
 - **Hermes that updates itself.** A normal git checkout on a persistent volume; `hermes update --yes` runs every 12 hours and the gateway restarts on the new code.
 - **Signal that works.** signal-cli 0.14 (Java 25, arm64 libsignal included), linked as a secondary device, in its own container.
 - **No personal keys.** Models come from Docker AI Models via the `docker/inference` mixin, which the kit set bundles. The sandbox holds none of your provider keys.
-- **Isolated by default.** Hermes, signal-cli and Chromium each get a read-only, capability-free, non-root container, firewalled to the sandbox proxy. The Signal keys aren't in the agent's reach. [Details below](#isolation-hermes-signal-and-the-browser-in-separate-containers).
+- **Isolated by default.** Hermes, signal-cli and Chromium each get their own image and a read-only, capability-free, non-root container, firewalled to the sandbox proxy. The Signal keys aren't in the agent's reach. [Details below](#isolation-hermes-signal-and-the-browser-in-separate-containers).
+- **On Docker Hardened Images.** Each container's image is built `FROM` a [DHI](https://www.docker.com/products/hardened-images/) base (free; `dhi.io`) and installs Docker's hardened system packages where they exist ([details](#whats-hardened-and-whats-not)).
 - **Fresh and tested.** Images are rebuilt every 12 hours on the latest Hermes release and `sbx/shell`, smoke-tested on amd64 and arm64, and only then published.
 
 ## Quick start
@@ -78,7 +79,7 @@ hermes-containers status | logs signal|hermes|browser | shell <name> | restart
 hermes-signal upgrade             # pull the newest published image and recreate (Hermes's state is in the volume)
 ```
 
-`hermes` in the sandbox shell attaches your terminal to the hermes container, so `sbx run` and `hermes acp` work as usual. The agent has no `sudo`/`apt` inside its container. The image is about 3 GB and the sandbox's Docker engine has room for one version at a time (`upgrade` removes the old one first).
+`hermes` in the sandbox shell attaches your terminal to the hermes container, so `sbx run` and `hermes acp` work as usual. The agent has no `sudo`/`apt` inside its container. The three images total about 1.9 GB on disk (about 0.7 GB each to pull) and the sandbox's Docker engine has room for one set at a time (`upgrade` removes the old ones first).
 
 ## Models and keys
 
@@ -119,15 +120,17 @@ Pass with `--kit-arg hermes-signal.<name>=<value>`.
 | Hermes in a running sandbox | `hermes-autoupdate` runs `hermes update --yes`; the gateway exits 75 and supervisord relaunches it on the new code | every 12 h; retries hourly after a failure |
 | Published images | `.github/workflows/publish.yml`: latest Hermes release → rebuild on the current `sbx/shell` digest → smoke test on amd64 and arm64 → publish → `kit-tck validate` | every 12 h (05:23 and 17:23 UTC), on pushes, on demand |
 
-Three Docker Hub repos: `mcavage/hermes-signal` (the kit set to run: workload + `docker/inference`), `mcavage/hermes-signal-workload` (the workload kit it's built from) and `mcavage/hermes-signal-base` (images; the `runtime` tag is the image without the Hermes seed that the containers run from). Tags: `latest`, `YYYYMMDD`, the version, and `fp-<hash>` (a fingerprint of the Hermes release, base digest and repo files; unchanged inputs mean no publish). A Hermes release that breaks the kit stops the publish.
+Four Docker Hub repos: `mcavage/hermes-signal` (the kit set to run: workload + `docker/inference`), `mcavage/hermes-signal-workload` (the workload kit it's built from), `mcavage/hermes-signal-base` (the workload image the sandbox itself runs) and `mcavage/hermes-signal-runtime` (the three container images, tagged `hermes`, `signal` and `browser`). Tags: `latest`, `YYYYMMDD`, the version, and `fp-<hash>` (a fingerprint of the Hermes release, base digest and repo files; unchanged inputs mean no publish). A Hermes release that breaks the kit stops the publish.
 
 ## How it's built
 
 ```
-base/                 image: sbx/shell (Docker Hardened Images, Debian 13) + Java 25 + signal-cli
-                      + supervisord + Chromium libraries + kit scripts + a Hermes seed
-  bin/                scripts (/opt/hermes-signal/bin)
-  etc/                supervisord config, shell profile, seccomp profile, Python wrapper
+base/                 the images
+  Dockerfile          workload: sbx/shell (Docker Hardened Images) + admin scripts + a Hermes seed
+  Dockerfile.hermes   container: dhi.io/debian-base + agent tools, supervisor
+  Dockerfile.signal   container: dhi.io/eclipse-temurin (Java 25) + signal-cli
+  Dockerfile.browser  container: dhi.io/debian-base + Chromium's libraries
+  bin/ etc/           scripts, supervisord config, seccomp profile, Python wrapper
 kit/                  the workload kit: descriptor + a tiny Dockerfile on the base
 kit-set/              the set people run: workload + docker/inference
 hub/                  Docker Hub overview pages
@@ -139,11 +142,21 @@ scripts/              smoke tests, Hub description sync
 - **Process model.** The kit's startup hook starts the three containers in the background. In the hermes container supervisord runs the gateway with `--external-supervisor`: after an update or `/restart` it exits 75 and is relaunched; exit 78 (no platform configured yet) parks it.
 - **Egress.** Everything goes through the sandbox proxy. signal-cli's JVM gets proxy flags derived from `HTTPS_PROXY`; Signal's own TLS is tunnelled, not intercepted.
 
+## What's hardened and what's not
+
+| | |
+|---|---|
+| **Workload image** (what the sandbox itself runs) | Docker's `sbx/shell` template, built on Docker Hardened Images (Debian 13), plus the kit's scripts and a Hermes seed. |
+| **hermes, signal, browser container images** | `FROM dhi.io/debian-base:trixie-dev` (hermes, browser) and `dhi.io/eclipse-temurin:25-jdk-dev` (signal), pinned by digest. `apt` prefers Docker's hardened system packages (`+dhi` builds) and falls back to Debian for packages not in the hardened set (for example `supervisor`). |
+| **Not hardened** | signal-cli and the aarch64 libsignal library (checksum-pinned downloads), and Hermes with its toolchain (Python, Node, Chromium), which Hermes's installer fetches into the volume. |
+
+Building needs a free Docker login for `dhi.io`; running the published images does not.
+
 ## Run your own publisher
 
-Fork, then add `DOCKERHUB_USERNAME` and `DOCKERHUB_TOKEN` (repo read/write) as Actions secrets, and `DOCKERHUB_NAMESPACE` as a variable if it differs from the username. Optionally add `DOCKERHUB_ADMIN_TOKEN` (admin scope) so `hub-readme.yml` can sync the overview pages. Make the Hub repos public: the web console and the in-sandbox image pull both need that.
+Fork, then add `DOCKERHUB_USERNAME` and `DOCKERHUB_TOKEN` (repo read/write; also used to log in to `dhi.io`) as Actions secrets, and `DOCKERHUB_NAMESPACE` as a variable if it differs from the username. Optionally add `DOCKERHUB_ADMIN_TOKEN` (admin scope) so `hub-readme.yml` can sync the overview pages. Make the Hub repos public: the web console and the in-sandbox image pull both need that.
 
-Smoke-test a built base image with `scripts/smoke.sh <image>`; in a sandbox, `hermes-containers check` runs the lockdown checks.
+Smoke-test a build with `scripts/smoke.sh <workload> <hermes> <signal> <browser>`; in a sandbox, `hermes-containers check` runs the lockdown checks.
 
 ## Security notes
 

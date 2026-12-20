@@ -2,13 +2,4 @@
 # Print the linked account's number (not a secret), or nothing. Runs in the signal container.
 f="${HS_SIGNAL_DATA:-/data/signal-cli}/data/accounts.json"
 [ -f "$f" ] || exit 0
-python3 -I - "$f" <<'PY'
-import json, sys
-try:
-    accounts = json.load(open(sys.argv[1])).get("accounts", [])
-except Exception:
-    sys.exit(0)
-for a in accounts:
-    if a.get("number"):
-        print(a["number"]); break
-PY
+grep -o '"number"[[:space:]]*:[[:space:]]*"[^"]*"' "$f" 2>/dev/null | head -n 1 | cut -d'"' -f4

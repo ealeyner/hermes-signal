@@ -1,0 +1,72 @@
+# syntax=docker/dockerfile:1
+#
+# The signal-cli container: a Docker Hardened Images Java base (hardened system
+# packages preferred by apt, Debian as the fallback) + signal-cli. Nothing else:
+# no Python, no Chromium, no Hermes. Runs as uid 1001 with a read-only root.
+ARG JAVA_IMAGE=dhi.io/eclipse-temurin:25-jdk-dev
+ARG TOOLS_IMAGE=dhi.io/python:3.14-debian13-dev
+
+# signal-cli (JVM build), checksum-pinned. Trim natives for other platforms
+# (~280 MB of macOS/Windows/other-arch libraries) and, on arm64, add the aarch64
+# JNI library under the resource name libsignal's loader looks for (upstream
+# bundles only x86_64 Linux natives; exquo/signal-libs-build publishes matching
+# aarch64 builds).
+FROM ${TOOLS_IMAGE} AS sigcli
+ARG TARGETARCH
+ARG SIGNAL_CLI_VERSION=0.14.11
+ARG SIGNAL_CLI_SHA256=8653c5eb2b6ca7ba7561a198142b5534b7aa082460e4080afa2968948d969c77
+# Must match the libsignal-client jar inside the signal-cli release.
+ARG LIBSIGNAL_VERSION=0.108.8
+ARG LIBSIGNAL_ARM64_SHA256=946104a274615f457a7d8e4455229b968213b513ead237204117dc31169ad312
+USER root
+RUN apt-get update && apt-get install -y --no-install-recommends curl ca-certificates gzip tar && rm -rf /var/lib/apt/lists/*
+RUN set -eux; \
+    mkdir -p /work && cd /work; \
+    curl -fsSL -o signal-cli.tgz \
+      "https://github.com/AsamK/signal-cli/releases/download/v${SIGNAL_CLI_VERSION}/signal-cli-${SIGNAL_CLI_VERSION}.tar.gz"; \
+    echo "${SIGNAL_CLI_SHA256}  signal-cli.tgz" | sha256sum -c -; \
+    tar xzf signal-cli.tgz; \
+    mv "signal-cli-${SIGNAL_CLI_VERSION}" /opt/signal-cli; \
+    jar="$(ls /opt/signal-cli/lib/libsignal-client-*.jar)"; \
+    case "$jar" in *"-${LIBSIGNAL_VERSION}.jar") ;; *) echo "libsignal version mismatch: $jar vs ${LIBSIGNAL_VERSION}" >&2; exit 1;; esac; \
+    if [ "$TARGETARCH" = "arm64" ]; then \
+      curl -fsSL -o libsignal-arm64.tgz \
+        "https://github.com/exquo/signal-libs-build/releases/download/libsignal_v${LIBSIGNAL_VERSION}/libsignal_jni.so-v${LIBSIGNAL_VERSION}-aarch64-unknown-linux-gnu.tar.gz"; \
+      echo "${LIBSIGNAL_ARM64_SHA256}  libsignal-arm64.tgz" | sha256sum -c -; \
+      tar xzf libsignal-arm64.tgz; \
+      mv libsignal_jni.so libsignal_jni_aarch64.so; \
+      keep=libsignal_jni_aarch64.so; \
+    else \
+      keep=libsignal_jni_amd64.so; \
+    fi; \
+    python3 -I - "$jar" "$keep" <<'PY'
+import os, sys, zipfile
+jar, keep = sys.argv[1], sys.argv[2]
+tmp = jar + ".tmp"
+with zipfile.ZipFile(jar) as src, zipfile.ZipFile(tmp, "w", zipfile.ZIP_DEFLATED) as dst:
+    for item in src.infolist():
+        name = item.filename
+        if name.endswith((".so", ".dylib", ".dll")) and name != keep:
+            continue
+        dst.writestr(item, src.read(name))
+    if keep not in src.namelist():
+        dst.write(keep, keep)   # arm64: add the downloaded library
+os.replace(tmp, jar)
+PY
+
+FROM ${JAVA_IMAGE}
+USER root
+RUN apt-get update \
+ && apt-get install -y --no-install-recommends bash curl ca-certificates \
+ && rm -rf /var/lib/apt/lists/* \
+ && echo 'signal:x:1001:1001::/tmp:/bin/bash' >> /etc/passwd \
+ && echo 'signal:x:1001:' >> /etc/group
+COPY --from=sigcli /opt/signal-cli /opt/signal-cli
+COPY --chmod=0755 bin/signal-container-entry bin/signal-container-account bin/signal-cli-run /opt/hermes-signal/bin/
+# libsignal unpacks its JNI library into java.io.tmpdir and loads it: /tmp must be world-writable.
+RUN chmod 1777 /tmp && /opt/signal-cli/bin/signal-cli --version && rm -rf /tmp/* /tmp/.[!.]*
+ENV PATH=/opt/hermes-signal/bin:$PATH \
+    HERMES_SIGNAL_ROLE=signal-container \
+    HS_SIGNAL_DATA=/data/signal-cli
+USER 1001:1001
+ENTRYPOINT ["/opt/hermes-signal/bin/signal-container-entry"]
