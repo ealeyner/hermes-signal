@@ -115,7 +115,7 @@ cmd_doctor() {
   fi
   check "TLS to github.com through the proxy (update path)" "$H curl -fsS -o /dev/null --max-time 10 https://api.github.com" "check the kit network policy"
   echo "Signal"
-  check "signal container runs Java 25+" "$S java -version 2>&1 | grep -qE 'version \"(2[5-9]|[3-9][0-9])'" "image problem; hermes-signal upgrade"
+  check "signal container runs Java 25+" "$S java -version 2>&1 | grep -E 'version \"(2[5-9]|[3-9][0-9])'" "image problem; hermes-signal upgrade"
   echo "        $($S /opt/hermes-signal/bin/signal-cli-run --version 2>/dev/null | grep -v JAVA_TOOL)"
   check "reach chat.signal.org:443 through the egress proxy" "$S curl -ksS -o /dev/null --max-time 10 https://chat.signal.org/" "add *.signal.org:443 to the network policy"
   check "an account is linked (in the signal container)" "[ -n '$acct' ]" "run: hermes-signal link +1..."

@@ -193,12 +193,16 @@ cmd_up() {
   himg="$(image_ref hermes)"; simg="$(image_ref signal)"; bimg="$(image_ref browser)"
   [ -n "$himg" ] && [ -n "$simg" ] && [ -n "$bimg" ] || die "no image references (expected $IMAGES_FILE, written when the kit was built)"
   wait_engine
+  local pids=() ref pid
   for role in hermes signal browser; do
-    local ref; ref="$(image_ref "$role")"
+    ref="$(image_ref "$role")"
     if ! docker image inspect "$ref" >/dev/null 2>&1; then
       say "pulling the $role image (first start only) ..."
-      docker pull -q "$ref" >/dev/null || die "could not pull $ref. A locally built image can't be used here: the sandbox's Docker engine only sees registries."
+      docker pull -q "$ref" >/dev/null & pids+=($!)
     fi
+  done
+  for pid in "${pids[@]}"; do
+    wait "$pid" || die "could not pull an image. A locally built image can't be used here: the sandbox's Docker engine only sees registries."
   done
   ensure_network
   apply_firewall
