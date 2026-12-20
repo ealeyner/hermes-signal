@@ -1,1 +1,1 @@
-Hermes Agent + Signal as a Docker Sandboxes kit: supervised gateway, signal-cli, self-updating
+Hermes Agent + Signal as a Docker Sandboxes kit: isolated containers, Docker AI Models

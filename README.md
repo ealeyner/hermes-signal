@@ -4,32 +4,31 @@
 [![publish](https://github.com/mcavage/hermes-signal/actions/workflows/publish.yml/badge.svg)](https://github.com/mcavage/hermes-signal/actions/workflows/publish.yml)
 [![License: MIT](https://img.shields.io/badge/License-MIT-green?style=flat-square)](LICENSE)
 
-An always-on [Hermes Agent](https://hermes-agent.nousresearch.com/) you can text on **Signal**, as a [Docker Sandboxes](https://docs.docker.com/ai/sandboxes/) kit. Runs locally or in the cloud, keeps itself up to date, and can run with the agent, Signal and the browser in separate locked-down containers.
+An always-on [Hermes Agent](https://hermes-agent.nousresearch.com/) you can text on **Signal**, as a [Docker Sandboxes](https://docs.docker.com/ai/sandboxes/) kit. It runs locally or in the cloud, keeps itself up to date, uses Docker AI Models (no personal API keys in the sandbox), and runs Hermes, signal-cli and Chromium in separate locked-down containers.
 
 - **Hermes that updates itself.** A normal git checkout on a persistent volume; `hermes update --yes` runs every 12 hours and the gateway restarts on the new code.
-- **A supervised gateway.** No systemd needed: supervisord keeps `hermes gateway run --external-supervisor` and signal-cli running.
-- **Signal that works.** signal-cli 0.14 (Java 25, arm64 libsignal included), linked as a secondary device.
-- **Keys stay on the host.** Anthropic, OpenAI and OpenRouter credentials are injected by the sandbox proxy. Optional [Docker AI Models](#docker-ai-models) via `docker/inference`.
-- **Optional container isolation.** Hermes, signal-cli and Chromium in three hardened containers; [details below](#isolation-hermes-and-signal-cli-in-separate-containers).
+- **Signal that works.** signal-cli 0.14 (Java 25, arm64 libsignal included), linked as a secondary device, in its own container.
+- **No personal keys.** Models come from Docker AI Models via the `docker/inference` mixin, which the kit set bundles. The sandbox holds none of your provider keys.
+- **Isolated by default.** Hermes, signal-cli and Chromium each get a read-only, capability-free, non-root container, firewalled to the sandbox proxy. The Signal keys aren't in the agent's reach. [Details below](#isolation-hermes-signal-and-the-browser-in-separate-containers).
 - **Fresh and tested.** Images are rebuilt every 12 hours on the latest Hermes release and `sbx/shell`, smoke-tested on amd64 and arm64, and only then published.
 
 ## Quick start
 
 ```bash
-sbx secret set anthropic          # or openai / openrouter
+sbx login                                   # Docker AI Models bill to your Docker account
 sbx run --name hermes mcavage/hermes-signal:latest
 ```
 
 | Where | How |
 |---|---|
-| Local | the command above (the first create takes a few minutes) |
-| Cloud | `sbx --cloud secret set anthropic && sbx --cloud run mcavage/hermes-signal:latest` |
+| Local | the command above |
+| Cloud | `sbx --cloud run mcavage/hermes-signal:latest` |
 | Web console | New → add a public kit → `mcavage/hermes-signal:latest` |
 | 24/7 on sbx+ | `sbx run --type included --ttl none --name hermes-24x7 --cloud mcavage/hermes-signal` |
 
-Pick **Small (2 vCPU / 4 GB)** or larger. Add your skills with `--kit-arg hermes-signal.skillsRepo=https://github.com/<you>/skills`.
+Add your skills with `--kit-arg hermes-signal.skillsRepo=https://github.com/<you>/skills`. The first start pulls the container image into the sandbox's Docker engine, so give it a few minutes before the first `hermes` attach.
 
-In cloud sandboxes `~/.hermes` lives on the sandbox's own disk (the `kit storage … is not provisioned for cloud sandboxes` warning is expected): it survives stop and resume, not deleting the sandbox.
+In cloud sandboxes `~/.hermes` and the Signal data live on the sandbox's own disk (the `kit storage … is not provisioned for cloud sandboxes` warning is expected). They survive stop and resume, and go when the sandbox is deleted.
 
 ## Link Signal
 
@@ -41,11 +40,11 @@ hermes-signal allow +15551234567,+15557654321    # who may talk to the bot
 hermes-signal doctor                             # end-to-end health check
 ```
 
-Use a **dedicated number** if you can. Linking your own account (and talking to the bot through *Note to Self*) works, but the sandbox then becomes a full second device on your account. Without an allowlist, unknown senders get a pairing code (`hermes pairing approve signal CODE`).
+Use a **dedicated number** if you can. Linking your own account (and talking to the bot through *Note to Self*) works, but the sandbox then becomes a full second device on your account. Without an allowlist, unknown senders get a pairing code (`hermes pairing approve signal CODE`). The Signal data lives on the sandbox's disk and is deleted with it; `hermes-signal reset` forgets the link sooner.
 
-## Isolation: Hermes and signal-cli in separate containers
+## Isolation: Hermes, Signal and the browser in separate containers
 
-`--kit-arg hermes-signal.isolation=containers` runs the agent, Signal and the browser in three hardened containers inside the sandbox. Use it when the agent can be prompt-injected (any agent with a terminal and a chat channel can) and the Signal identity keys must stay out of its reach.
+The agent can be prompt-injected (any agent with a terminal and a chat channel can), so the Signal identity keys and the browser never share a filesystem with it.
 
 ```
 ┌ sandbox (microVM, Docker engine) ─────────────────────────────────────────────────────┐
@@ -54,8 +53,8 @@ Use a **dedicated number** if you can. Linking your own account (and talking to 
 │  ┌ hs-hermes ────────────┐ http://signal:8080 ┌ hs-signal ─────────┐                   │
 │  │ Hermes gateway, TUI,  │ ─────────────────▶ │ signal-cli daemon  │                   │
 │  │ cron, auto-update     │                    │ uid 1001; owns the │                   │
-│  │ ~/.hermes + workspace │                    │ identity keys (own │                   │
-│  └───────────┬───────────┘                    │ volume, mode 0700) │                   │
+│  │ ~/.hermes + workspace │                    │ identity keys, on  │                   │
+│  └───────────┬───────────┘                    │ the sandbox disk   │                   │
 │              │ DevTools (CDP) :9222           └────────────────────┘                   │
 │  ┌ hs-browser ▼──────────┐                                                             │
 │  │ Chromium, its OWN     │   all three: read-only rootfs · no capabilities ·           │
@@ -66,7 +65,7 @@ Use a **dedicated number** if you can. Linking your own account (and talking to 
 └────────────────────────────────────────────────────────────────────────────────────────┘
 ```
 
-- **Keys:** the agent's container has no Docker socket, no root and no capabilities, can't mount the Signal volume, and can reach only the proxy and `signal:8080`. Direct internet from the containers is dropped.
+- **Keys:** the agent's container has no Docker socket, no root and no capabilities, can't read the Signal data, and can reach only the proxy, `signal:8080` and the browser. Direct internet from the containers is dropped.
 - **Browser:** Chromium runs apart from Hermes with its own sandbox on (a seccomp profile based on Docker's default allows exactly the namespaces it needs), a throwaway profile, and none of Hermes's files. Hermes drives it over DevTools (`BROWSER_CDP_URL`).
 - **Design rule:** the admin plane (hooks, the launcher, `hermes-signal`, `hermes-containers`) owns the Docker socket, so it never executes anything the agent can write (`~/.hermes`, the workspace). Anything that must run Hermes code goes through `docker exec` in its container.
 - **Not covered:** a compromised agent can still use the signal-cli API while the sandbox runs (it has no authentication), can read cookies of anything the browser is logged into (Hermes's `browser_cdp` tool exposes them), and can edit its own allowlist. Keep the browser logged out of anything sensitive and use a dedicated Signal number.
@@ -76,10 +75,16 @@ Operate it from the sandbox shell:
 ```bash
 hermes-signal doctor              # includes the lockdown, checked from inside the containers
 hermes-containers status | logs signal|hermes|browser | shell <name> | restart
-hermes-signal upgrade             # pull the newest published image and recreate (state is in volumes)
+hermes-signal upgrade             # pull the newest published image and recreate (Hermes's state is in the volume)
 ```
 
-`hermes` in the sandbox shell attaches your terminal to the hermes container, so `sbx run` and `hermes acp` work as usual. The first start pulls a ~3 GB image into the sandbox's Docker engine; the agent has no `sudo`/`apt` inside its container.
+`hermes` in the sandbox shell attaches your terminal to the hermes container, so `sbx run` and `hermes acp` work as usual. The agent has no `sudo`/`apt` inside its container. The image is about 3 GB and the sandbox's Docker engine has room for one version at a time (`upgrade` removes the old one first).
+
+## Models and keys
+
+The sandbox holds none of your own provider keys. `docker/inference` (bundled in the kit set) points Hermes at Docker AI Models (`provider: custom:docker-managed`) and a proxy-managed `sbx login` credential. To use something else, run `hermes model` inside the container (a key you enter there lives in the sandbox, in `~/.hermes/.env`; the network policy allows Nous Portal and OpenRouter-style hosts but not the major provider APIs by default).
+
+Hermes asks "Help improve Hermes?" on first use; the kit answers it **off** so nothing is collected or sent (`hermes setup telemetry` changes it).
 
 ## Configuration
 
@@ -87,17 +92,10 @@ Pass with `--kit-arg hermes-signal.<name>=<value>`.
 
 | Argument | Default | |
 |---|---|---|
-| `isolation` | `none` | `containers`: separate hardened containers (above) |
 | `autoUpdate` | `true` | run `hermes update --yes` every 12 hours |
-| `channel` | `stable` | Hermes release channel for the first install (`main` runs the upstream installer) |
+| `channel` | `stable` | Hermes release channel for the first install (`main` runs the upstream installer instead of the baked-in seed) |
 | `browser` | `true` | include Hermes's Chromium (`false` runs the upstream installer without it) |
-| `provider`, `model` | empty | pin `model.provider` / `model.default` on every start (empty: choose from bound credentials) |
 | `skillsRepo`, `skillsRef` | empty | an [agentskills.io](https://agentskills.io) repo mounted into Hermes and fast-forwarded on each start if clean |
-| `base`, `runtime` | published images | base image refs for source builds |
-
-### Docker AI Models
-
-`--kit docker/inference` points Hermes at Docker-hosted models (`provider: custom:docker-managed`); the kit leaves that choice alone. It works in both isolation modes.
 
 ## Day 2
 
@@ -105,9 +103,9 @@ Pass with `--kit-arg hermes-signal.<name>=<value>`.
 |---|---|
 | Update Hermes now | `hermes update` (or wait; it runs every 12 h) · `hermes update --check` |
 | Follow `main` | `hermes update --set-channel main` |
-| Status / logs | `hermes-signal status` · `hermes-signal logs gateway\|signal\|bootstrap\|autoupdate` |
-| Restart | `hermes gateway restart` · `hermes-signal restart signal` |
-| New signal-cli | rebuilt images carry it; `hermes-signal upgrade` (containers) or `hermes-signal update-cli <ver> <sha256>` (no isolation, amd64) |
+| Status / logs | `hermes-signal status` · `hermes-signal logs gateway\|signal\|browser\|bootstrap\|autoupdate` |
+| Restart | `hermes gateway restart` · `hermes-signal restart signal\|browser\|gateway\|all` |
+| New signal-cli or base image | `hermes-signal upgrade` |
 | Change kit behaviour | edit the descriptor → rebuild → create a **new** sandbox (a restart doesn't re-read the kit) |
 
 ## Skills
@@ -121,7 +119,7 @@ Pass with `--kit-arg hermes-signal.<name>=<value>`.
 | Hermes in a running sandbox | `hermes-autoupdate` runs `hermes update --yes`; the gateway exits 75 and supervisord relaunches it on the new code | every 12 h; retries hourly after a failure |
 | Published images | `.github/workflows/publish.yml`: latest Hermes release → rebuild on the current `sbx/shell` digest → smoke test on amd64 and arm64 → publish → `kit-tck validate` | every 12 h (05:23 and 17:23 UTC), on pushes, on demand |
 
-Tags on `mcavage/hermes-signal` and `mcavage/hermes-signal-base`: `latest`, `YYYYMMDD`, the kit version, and `fp-<hash>` (a fingerprint of the Hermes release, base digest and repo files; unchanged inputs mean no publish). `hermes-signal-base:runtime` is the same image without the Hermes seed, used by the isolation containers. A Hermes release that breaks the kit stops the publish.
+Three Docker Hub repos: `mcavage/hermes-signal` (the kit set to run: workload + `docker/inference`), `mcavage/hermes-signal-workload` (the workload kit it's built from) and `mcavage/hermes-signal-base` (images; the `runtime` tag is the image without the Hermes seed that the containers run from). Tags: `latest`, `YYYYMMDD`, the version, and `fp-<hash>` (a fingerprint of the Hermes release, base digest and repo files; unchanged inputs mean no publish). A Hermes release that breaks the kit stops the publish.
 
 ## How it's built
 
@@ -129,37 +127,28 @@ Tags on `mcavage/hermes-signal` and `mcavage/hermes-signal-base`: `latest`, `YYY
 base/                 image: sbx/shell (Docker Hardened Images, Debian 13) + Java 25 + signal-cli
                       + supervisord + Chromium libraries + kit scripts + a Hermes seed
   bin/                scripts (/opt/hermes-signal/bin)
-  etc/                supervisord configs, shell profile, seccomp profile, Python wrapper
-kit/                  the kit: descriptor + a tiny Dockerfile on the base
+  etc/                supervisord config, shell profile, seccomp profile, Python wrapper
+kit/                  the workload kit: descriptor + a tiny Dockerfile on the base
+kit-set/              the set people run: workload + docker/inference
 hub/                  Docker Hub overview pages
 scripts/              smoke tests, Hub description sync
-.github/workflows/    publish (images) and hub-readme (overview pages)
+.github/workflows/    publish (images + kits) and hub-readme (overview pages)
 ```
 
-- **Hermes seed.** The image carries the current stable Hermes at `/opt/hermes-seed`; the first create copies it into the `~/.hermes` volume (about 14 s, against about 5 min for the upstream installer). From then on Hermes owns and updates its checkout. `channel=main` and `browser=false` skip the seed.
-- **Process model.** `hermes-services` starts supervisord (or the containers) from the kit's startup hook. The gateway runs with `--external-supervisor`: after an update or `/restart` it exits 75 and is relaunched; exit 78 (no platform configured yet) parks it.
-- **Credentials.** `hermes-cred-resolve` reconciles the proxy's credential placeholders with Hermes's provider auto-detection at every start, so an unbound provider isn't picked by mistake.
+- **Hermes seed.** The image carries the current stable Hermes at `/opt/hermes-seed`; the first create copies it into the `~/.hermes` volume (about 14 s, against about 5 min for the upstream installer). From then on Hermes owns and updates its checkout.
+- **Process model.** The kit's startup hook starts the three containers in the background. In the hermes container supervisord runs the gateway with `--external-supervisor`: after an update or `/restart` it exits 75 and is relaunched; exit 78 (no platform configured yet) parks it.
 - **Egress.** Everything goes through the sandbox proxy. signal-cli's JVM gets proxy flags derived from `HTTPS_PROXY`; Signal's own TLS is tunnelled, not intercepted.
 
 ## Run your own publisher
 
-Fork, then add `DOCKERHUB_USERNAME` and `DOCKERHUB_TOKEN` (repo read/write) as Actions secrets, and `DOCKERHUB_NAMESPACE` as a variable if it differs from the username. Optionally add `DOCKERHUB_ADMIN_TOKEN` (admin scope) so `hub-readme.yml` can sync the overview pages. Make the Hub repos public if you want the web console to launch them.
+Fork, then add `DOCKERHUB_USERNAME` and `DOCKERHUB_TOKEN` (repo read/write) as Actions secrets, and `DOCKERHUB_NAMESPACE` as a variable if it differs from the username. Optionally add `DOCKERHUB_ADMIN_TOKEN` (admin scope) so `hub-readme.yml` can sync the overview pages. Make the Hub repos public: the web console and the in-sandbox image pull both need that.
 
-By hand:
-
-```bash
-docker buildx build base/ --platform linux/amd64,linux/arm64 -t docker.io/<you>/hermes-signal-base:dev --push
-docker buildx build kit/ -f kit/hermes-signal.yaml \
-  --build-arg base=docker.io/<you>/hermes-signal-base:dev \
-  --platform linux/amd64,linux/arm64 -t docker.io/<you>/hermes-signal:dev --push
-```
-
-Smoke-test a built base image with `scripts/smoke.sh <image>`; in a sandbox with isolation on, `hermes-containers check` runs the lockdown checks.
+Smoke-test a built base image with `scripts/smoke.sh <image>`; in a sandbox, `hermes-containers check` runs the lockdown checks.
 
 ## Security notes
 
-- Model API keys never enter the sandbox; the proxy injects them.
-- The Signal linked-device credentials do live in the sandbox (`~/.hermes/signal-cli`, or the signal container with isolation on). Treat the sandbox as a device on your account, and revoke it any time from Signal → Settings → Linked devices.
+- The sandbox holds none of your provider keys.
+- The Signal linked-device credentials live in the signal container's data directory on the sandbox's disk (deleted with the sandbox). Treat the sandbox as a device on your account, and revoke it any time from Signal → Settings → Linked devices.
 - The agent has a terminal. Always set an allowlist or use DM pairing.
 - Message contents are never written to the logs (`--no-receive-stdout`).
 

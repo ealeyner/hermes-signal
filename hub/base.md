@@ -11,7 +11,7 @@
 ![amd64 | arm64](https://img.shields.io/badge/platforms-linux%2Famd64_%7C_linux%2Farm64-555)
 ![Docker Pulls](https://img.shields.io/docker/pulls/mcavage/hermes-signal-base)
 
-> **This is the base layer for the [`mcavage/hermes-signal`](https://hub.docker.com/r/mcavage/hermes-signal) sandbox kit. You probably want that one.**
+> **This is the image layer under the [`mcavage/hermes-signal`](https://hub.docker.com/r/mcavage/hermes-signal) sandbox kit. You probably want that one.**
 > Docker Sandboxes' web console limits a kit's own layers to 64 MiB and requires a public base image, so the heavy parts live here and the kit is just the descriptor.
 
 ## What's inside
@@ -28,6 +28,7 @@
 | `latest` | Newest build |
 | `YYYYMMDD` | Build date |
 | `fp-<hash>` | Content fingerprint: Hermes release + `sbx/shell` digest + repo files |
+| `runtime`, `runtime-YYYYMMDD` | The same image without the Hermes seed: what the three containers run from (about half the size) |
 | `ci-<hash>-amd64`, `ci-<hash>-arm64` | Per-architecture images behind the multi-arch tags |
 
 Images carry labels with the source commit and the Hermes release they were tested against (`io.github.mcavage.hermes-signal.tested-hermes`). Rebuilt every 12 hours by [GitHub Actions](https://github.com/mcavage/hermes-signal/actions/workflows/publish.yml), and only published after a smoke test on both architectures.

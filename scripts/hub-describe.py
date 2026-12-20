@@ -28,6 +28,7 @@ else:
     token = sys.argv[1]
 
 for repo, doc, short in (("hermes-signal", "kit.md", "short-kit.txt"),
+                         ("hermes-signal-workload", "workload.md", "short-workload.txt"),
                          ("hermes-signal-base", "base.md", "short-base.txt")):
     body = {"description": open(os.path.join(hub, short)).read().strip(),
             "full_description": open(os.path.join(hub, doc)).read()}
