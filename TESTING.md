@@ -92,7 +92,7 @@ Send the bot a message: use *Note to Self* if you linked your own account. You s
 |---|---|---|
 | Gateway self-restart | `hermes gateway restart` | new PID in `hermes-signal status`; Signal still answers |
 | Containers (always on) | create from the published kit; first `hermes` waits for the image pull; then `hermes-signal doctor` | every line of the "Containers" block `ok`; `hermes-containers check` exits 0 |
-| Daily auto-update | `hermes-signal doctor` shows "auto-update (12 h): on, next attempt …"; to force it, `echo 0 > ~/.hermes/.kit-autoupdate-next && hermes-signal restart autoupdate`, then `hermes-signal logs autoupdate` | `hermes update --yes` runs after the 5-minute settle; gateway respawns if the code moved |
+| Daily auto-update | `hermes-signal doctor` shows "auto-update (01:00 PT): on, next attempt …"; to run it on demand, `hermes-signal update`, then `hermes-signal logs autoupdate` | checks for a release; if one is available, suspends browser/signal/gateway, runs `hermes update --yes`, and resumes them |
 | Update path | `hermes update` (or `hermes update --set-channel main` to force a change) | gateway log shows exit 75 → respawn on new version; `hermes --version` changed |
 | Container restart | `sbx stop hs-local && sbx run hs-local` | supervisord back, signal-cli RUNNING, still linked |
 | Re-create keeps state (local) | `sbx rm hs-local`, re-run with the **same `--name`** | volume reattached: bootstrap says "already installed", still linked |

@@ -21,7 +21,7 @@ sbx login                                   # Docker AI Models bill to your Dock
 sbx run --name hermes mcavage/hermes-signal:latest
 ```
 
-Cloud sandbox: `sbx --cloud run mcavage/hermes-signal:latest`. Web console: **New → add a public kit →** `mcavage/hermes-signal:latest`. Pick **Small (2 vCPU / 4 GB)** or larger. The first start pulls the container image into the sandbox's Docker engine, so give it a few minutes before the first `hermes` attach.
+Cloud sandbox: `sbx --cloud run mcavage/hermes-signal:latest`. Web console: **New → add a public kit →** `mcavage/hermes-signal:latest`. Fits on the 2 GB **Included** shape (or larger). The first start pulls the container image into the sandbox's Docker engine, so give it a few minutes before the first `hermes` attach.
 
 ### Run it 24/7 (sbx+)
 
@@ -46,11 +46,11 @@ Use a **dedicated number** if you can. Linking your own account (and talking to 
 
 | | |
 |---|---|
-| **Hermes that updates itself** | A normal git checkout on a persistent volume. A fresh sandbox starts on the release CI last tested, then runs `hermes update --yes` every 12 hours. The gateway restarts itself on the new code. |
+| **Hermes that updates itself** | A normal git checkout on a persistent volume. A fresh sandbox starts on the release CI last tested, then updates daily at 01:00 Pacific (briefly suspending services so it fits in 2 GB). |
 | **Isolated by default** | Three containers (hermes, signal-cli, Chromium): read-only root filesystem, no capabilities, non-root, no Docker socket, egress only through the sandbox proxy. The Signal keys never share a filesystem with the agent. `hermes-signal doctor` proves it from the inside. |
 | **No personal keys** | Models come from Docker AI Models via `docker/inference`. Telemetry is answered **off**. |
 | **Signal that works** | signal-cli 0.14 with Java 25 (and the arm64 libsignal build), allowed through the network policy. |
-| **Browser tools** | Chromium runs in its own container with its own sandbox on and a throwaway profile. |
+| **Browser tools** | Chromium runs on demand in its own container with its own sandbox on and a throwaway profile, shutting down after 5 minutes idle. |
 
 ## Kit arguments
 
@@ -58,7 +58,7 @@ Pass with `--kit-arg hermes-signal.<name>=<value>`.
 
 | Argument | Default | Meaning |
 |---|---|---|
-| `autoUpdate` | `true` | Run `hermes update --yes` about every 12 hours (`false` to opt out) |
+| `autoUpdate` | `true` | Run `hermes update --yes` daily at 01:00 Pacific, suspending services during the update (`false` to opt out) |
 | `channel` | `stable` | Hermes release channel for the first install (`main` runs the upstream installer) |
 | `browser` | `true` | Include Hermes's Chromium (`false` runs the upstream installer without it) |
 | `skillsRepo` / `skillsRef` | empty | An [agentskills.io](https://agentskills.io) repo mounted into Hermes, fast-forwarded on each start if clean |

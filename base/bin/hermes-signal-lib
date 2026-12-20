@@ -26,9 +26,15 @@ HS_BROWSER_IP=172.30.0.12
 # Set once the agent has been able to write ~/.hermes: from then on the admin
 # plane runs nothing from it. On the sandbox's own disk, so it goes with the box.
 HS_DIRTY_MARKER=/var/lib/hermes-signal/containers-started
+# Admin-plane auto-update state/log (outside ~/.hermes so the agent can't tamper).
+HS_AUTOUPDATE_DIR=/var/lib/hermes-signal/autoupdate
+HS_AUTOUPDATE_PID=/tmp/hermes-autoupdate.pid
+HS_AUTOUPDATE_LOCK=/tmp/hermes-autoupdate.lock
 # Stable path inside the volume, written by Hermes's installer and kept by
 # `hermes update`. ~/.local/bin/hermes is a two-line wrapper around it.
 HERMES_REAL_BIN="$HERMES_HOME/hermes-agent/.hermes/bin/hermes"
+
+host_mem_mb() { awk '/^MemTotal:/ { printf "%d\n", $2 / 1024; exit }' /proc/meminfo 2>/dev/null || echo 4096; }
 
 # Value of KEY from the process env, falling back to $HERMES_HOME/.env.
 env_get() {

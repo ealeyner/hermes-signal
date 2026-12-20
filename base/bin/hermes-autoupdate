@@ -1,53 +1,267 @@
 #!/bin/bash
-# supervisord program: runs `hermes update --yes` about every 12 hours.
+# Admin-plane auto-updater: runs `hermes update --yes` daily at 01:00 Pacific
+# (configurable via HERMES_KIT_AUTOUPDATE_TZ / HERMES_KIT_AUTOUPDATE_HOUR).
 #
-# `hermes update` is a no-op when already current. When it does move the
-# checkout, the gateway (started with --external-supervisor) drains and exits
-# 75, and supervisord relaunches it on the new code.
+# Runs on the sandbox host (never inside hs-hermes), while respecting the
+# isolation boundary: it never executes anything from ~/.hermes directly; every
+# Hermes command runs via `docker exec hs-hermes`. Because it owns the Docker
+# socket, it can suspend hs-browser, hs-signal, and hermes-gateway during the
+# brief maintenance window so `hermes update` has nearly the entire 2 GB VM to
+# itself and never OOMs.
 #
-# Opt out with the kit arg autoUpdate=false (HERMES_KIT_AUTOUPDATE=false); the
-# program then parks (exit 0). Hermes serialises concurrent updates itself, so
-# a manual `hermes update` while this is running is refused, not corrupting.
+#   hermes-autoupdate [daemon]   run the daily 01:00 PT scheduler (single instance)
+#   hermes-autoupdate --now      run one suspend -> update -> resume cycle right now
+#   hermes-autoupdate --next     print the next scheduled maintenance window
 set -uo pipefail
 . /opt/hermes-signal/bin/hermes-signal-lib
 export HOME="${HOME:-/home/agent}"
 
-case "${HERMES_KIT_AUTOUPDATE:-true}" in
-  false|0|no|off) echo "hermes-autoupdate: disabled (autoUpdate=false). Parking."; exit 0 ;;
+TZ_NAME="${HERMES_KIT_AUTOUPDATE_TZ:-America/Los_Angeles}"
+HOUR="${HERMES_KIT_AUTOUPDATE_HOUR:-1}"
+RETRY_SECS=3600
+MAX_RETRIES=2
+MAX_LOG_BYTES=5242880
+
+die() { echo "hermes-autoupdate: $*" >&2; exit 1; }
+as_root() { if [ "$(id -u)" = 0 ]; then "$@"; else sudo -n "$@"; fi; }
+ctr_running() { [ "$(docker inspect -f '{{.State.Running}}' "$1" 2>/dev/null)" = true ]; }
+gwctl() { docker exec "$HS_HERMES_CTR" supervisorctl -c "$SUPERVISOR_CONF" "$@"; }
+
+next_window() {
+  local now today tomorrow hh target
+  now="$(date +%s)"
+  hh="$(printf '%02d' "$((10#${HOUR}))")"
+  today="$(TZ="$TZ_NAME" date +%F)"
+  target="$(TZ="$TZ_NAME" date -d "$today ${hh}:00:00" +%s 2>/dev/null || echo 0)"
+  if [ "$target" -le "$now" ]; then
+    tomorrow="$(TZ="$TZ_NAME" date -d "$today +1 day" +%F 2>/dev/null || true)"
+    target="$(TZ="$TZ_NAME" date -d "$tomorrow ${hh}:00:00" +%s 2>/dev/null || echo $((now + 86400)))"
+  fi
+  echo "$target"
+}
+
+fmt_epoch() {
+  local ts="$1"
+  TZ="$TZ_NAME" date -d "@$ts" '+%Y-%m-%d %H:%M:%S %Z' 2>/dev/null || echo "epoch $ts"
+}
+
+if [ "${1:-}" = "--next" ]; then
+  nx="$(next_window)"
+  printf '%s %s\n' "$nx" "$(fmt_epoch "$nx")"
+  exit 0
+fi
+
+[ "$HS_ROLE" = sandbox ] || die "run this from the sandbox admin shell, not inside a container"
+
+init_state_dir() {
+  if [ ! -d "$HS_AUTOUPDATE_DIR" ] || [ ! -w "$HS_AUTOUPDATE_DIR" ]; then
+    as_root install -d -m 0755 "$(dirname "$HS_AUTOUPDATE_DIR")" 2>/dev/null || true
+    as_root install -d -o "$(id -u)" -g "$(id -g)" -m 0700 "$HS_AUTOUPDATE_DIR" 2>/dev/null \
+      || mkdir -p "$HS_AUTOUPDATE_DIR" 2>/dev/null \
+      || HS_AUTOUPDATE_DIR="/tmp/hermes-autoupdate"
+    mkdir -p "$HS_AUTOUPDATE_DIR"
+  fi
+  STATE_FILE="$HS_AUTOUPDATE_DIR/next"
+  LOG_FILE="$HS_AUTOUPDATE_DIR/autoupdate.log"
+}
+
+rotate_log() {
+  local sz=0
+  [ -f "$LOG_FILE" ] && sz="$(wc -c < "$LOG_FILE" 2>/dev/null || echo 0)"
+  if [ "${sz:-0}" -gt "$MAX_LOG_BYTES" ]; then
+    mv -f "$LOG_FILE" "$LOG_FILE.1" 2>/dev/null || true
+  fi
+}
+
+TEE_STDOUT=0
+log() {
+  local line
+  line="$(printf '%s hermes-autoupdate: %s' "$(date -u +%FT%TZ)" "$*")"
+  printf '%s\n' "$line" >> "$LOG_FILE" 2>/dev/null || true
+  [ "$TEE_STDOUT" = 1 ] && printf '%s\n' "$line"
+}
+
+log_stream() {
+  if [ "$TEE_STDOUT" = 1 ]; then
+    tee -a "$LOG_FILE"
+  else
+    cat >> "$LOG_FILE"
+  fi
+}
+
+run_update() {
+  rotate_log
+  if ! docker info >/dev/null 2>&1; then
+    log "Docker engine not reachable; skipping"
+    return 1
+  fi
+  if ! ctr_running "$HS_HERMES_CTR"; then
+    log "hs-hermes is not running; skipping"
+    return 1
+  fi
+  if ! docker exec "$HS_HERMES_CTR" test -x "$HERMES_REAL_BIN" >/dev/null 2>&1; then
+    log "Hermes not installed yet; skipping"
+    return 1
+  fi
+
+  # Cheap pre-check while services stay up: avoid suspending anything on days
+  # with no new Hermes release.
+  local check_out check_rc
+  check_out="$(docker exec "$HS_HERMES_CTR" "$HERMES_REAL_BIN" update --check </dev/null 2>&1)"
+  check_rc=$?
+  if [ "$check_rc" -ne 0 ]; then
+    log "update --check failed (exit $check_rc)"
+    printf '%s\n' "$check_out" | log_stream
+    return 1
+  fi
+  if grep -qE 'Up to date with the latest release|No newer release:|Holding at this build:' <<<"$check_out"; then
+    log "already up to date ($(printf '%s\n' "$check_out" | grep -E '✓|Holding' | head -n1))"
+    return 0
+  fi
+
+  log "update available; acquiring container lock and suspending services"
+  # Serialize with `hermes-containers up/ensure` so an attaching session waits
+  # cleanly instead of restarting hs-signal/hs-browser mid-update.
+  exec 8>/tmp/hermes-containers-up.lock
+  flock 8
+
+  local was_browser=0 was_signal=0 was_gateway=0 orig_mem=0 raised=0 resumed=0 rc=0
+  ctr_running "$HS_BROWSER_CTR" && was_browser=1
+  ctr_running "$HS_SIGNAL_CTR" && was_signal=1
+  gwctl status hermes-gateway 2>/dev/null | grep -q RUNNING && was_gateway=1
+  orig_mem="$(docker inspect -f '{{.HostConfig.Memory}}' "$HS_HERMES_CTR" 2>/dev/null || echo 0)"
+  [[ "$orig_mem" =~ ^[0-9]+$ ]] || orig_mem=0
+
+  resume_all() {
+    [ "$resumed" = 1 ] && return 0
+    resumed=1
+    log "resuming services"
+    if [ "$raised" = 1 ] && [ "$orig_mem" -gt 0 ]; then
+      docker update --memory "$orig_mem" "$HS_HERMES_CTR" >/dev/null 2>&1 || true
+    fi
+    [ "$was_signal" = 1 ] && docker start "$HS_SIGNAL_CTR" >/dev/null 2>&1 || true
+    [ "$was_browser" = 1 ] && docker start "$HS_BROWSER_CTR" >/dev/null 2>&1 || true
+    if [ "$was_gateway" = 1 ]; then
+      gwctl start hermes-gateway >/dev/null 2>&1 || true
+    fi
+    exec 8>&- 2>/dev/null || true
+  }
+  trap 'resume_all; exit 130' INT TERM
+
+  [ "$was_browser" = 1 ] && docker stop -t 10 "$HS_BROWSER_CTR" >/dev/null 2>&1 || true
+  [ "$was_signal" = 1 ] && docker stop -t 15 "$HS_SIGNAL_CTR" >/dev/null 2>&1 || true
+  [ "$was_gateway" = 1 ] && gwctl stop hermes-gateway >/dev/null 2>&1 || true
+
+  local mem_mb update_mb
+  mem_mb="$(host_mem_mb)"
+  update_mb=$(( mem_mb > 512 ? mem_mb - 256 : mem_mb ))
+  if [ "$orig_mem" -gt 0 ] && [ $(( update_mb * 1048576 )) -gt "$orig_mem" ]; then
+    if docker update --memory "${update_mb}m" "$HS_HERMES_CTR" >/dev/null 2>&1; then
+      raised=1
+    fi
+  fi
+
+  log "running: hermes update --yes --no-gateway-restart"
+  docker exec \
+    -e HERMES_WEB_BUILD_LIGHT=1 \
+    -e RAYON_NUM_THREADS=1 \
+    -e NODE_OPTIONS="--max-old-space-size=768" \
+    "$HS_HERMES_CTR" \
+    "$HERMES_REAL_BIN" update --yes --no-gateway-restart </dev/null 2>&1 | log_stream
+  rc=${PIPESTATUS[0]}
+
+  resume_all
+  if [ "${IS_DAEMON:-0}" = 1 ]; then
+    trap 'rm -f "$HS_AUTOUPDATE_PID"; exit 0' INT TERM EXIT
+  else
+    trap - INT TERM
+  fi
+
+  if [ "$rc" -eq 0 ]; then
+    local ver
+    ver="$(docker exec "$HS_HERMES_CTR" "$HERMES_REAL_BIN" --version 2>/dev/null | head -n1)"
+    log "finished ($ver)"
+  else
+    log "failed (exit $rc); full Hermes log: $HERMES_HOME/logs/update.log"
+  fi
+  return "$rc"
+}
+
+init_state_dir
+
+case "${1:-daemon}" in
+  --now|now)
+    TEE_STDOUT=1
+    run_update
+    rc=$?
+    next_window > "$STATE_FILE" 2>/dev/null || true
+    exit "$rc"
+    ;;
+  daemon|"")
+    ;;
+  *)
+    die "usage: hermes-autoupdate [daemon|--now|--next]"
+    ;;
 esac
 
-interval=43200   # after a successful update (12 h)
-retry=3600       # after a failed one (1 h)
-settle=300       # let boot and the first session finish before touching the checkout
-state="$HERMES_HOME/.kit-autoupdate-next"   # epoch seconds of the next attempt
+case "${HERMES_KIT_AUTOUPDATE:-true}" in
+  false|0|no|off)
+    log "disabled (autoUpdate=false). Exiting."
+    rm -f "$HS_AUTOUPDATE_PID"
+    exit 0
+    ;;
+esac
 
-log() { printf '%s hermes-autoupdate: %s\n' "$(date -u +%FT%TZ)" "$*"; }
+exec 7>"$HS_AUTOUPDATE_LOCK"
+if ! flock -n 7; then
+  exit 0
+fi
+IS_DAEMON=1
+echo "$$" > "$HS_AUTOUPDATE_PID"
+trap 'rm -f "$HS_AUTOUPDATE_PID"; exit 0' INT TERM EXIT
 
-# A fresh install is already current: first attempt is one interval after it was made.
-[ -f "$state" ] || echo $(( $(date +%s) + interval )) > "$state"
+# Schedule the upcoming 01:00 Pacific window (keep an existing valid future slot
+# so restarts don't lose a scheduled retry or manually-requested slot).
+now="$(date +%s)"
+cur="$(cat "$STATE_FILE" 2>/dev/null || echo "")"
+if ! [[ "$cur" =~ ^[0-9]+$ ]] || [ "$cur" -le "$now" ] || [ "$cur" -gt $(( now + 93600 )) ]; then
+  next_window > "$STATE_FILE"
+fi
+log "scheduler started (daily at $(printf '%02d:00' "$((10#${HOUR}))") $TZ_NAME; next: $(fmt_epoch "$(cat "$STATE_FILE")"))"
 
-sleep "$settle"
+retries=0
 while :; do
-  next="$(cat "$state" 2>/dev/null)"
-  [[ "$next" =~ ^[0-9]+$ ]] || next=0
+  next="$(cat "$STATE_FILE" 2>/dev/null || echo 0)"
+  [[ "$next" =~ ^[0-9]+$ ]] || next="$(next_window)"
   now="$(date +%s)"
-  [ "$next" -gt "$now" ] && sleep $(( next - now ))
-
-  if ! hermes_installed; then
-    log "Hermes not installed yet; waiting"
-    sleep 600
+  if [ "$next" -gt "$now" ]; then
+    rem=$(( next - now ))
+    [ "$rem" -gt 3600 ] && rem=3600
+    sleep "$rem" & wait $!
     continue
   fi
 
-  log "running: hermes update --yes"
-  "$HERMES_REAL_BIN" update --yes </dev/null 2>&1
-  rc=$?
-  if [ "$rc" -eq 0 ]; then
-    wait=$interval
-    log "finished ($("$HERMES_REAL_BIN" --version 2>/dev/null | head -n1))"
-  else
-    wait=$retry
-    log "failed (exit $rc); retrying in $(( retry / 3600 ))h. Full log: $HERMES_HOME/logs/update.log"
+  # If the sandbox was stopped past the maintenance window and resumed later
+  # during the day, reschedule to the next 01:00 PT instead of interrupting work.
+  if [ $(( now - next )) -gt 7200 ]; then
+    nxt="$(next_window)"
+    echo "$nxt" > "$STATE_FILE"
+    retries=0
+    log "missed maintenance window while stopped; rescheduled to $(fmt_epoch "$nxt")"
+    continue
   fi
-  echo $(( $(date +%s) + wait )) > "$state"
+
+  if run_update; then
+    retries=0
+    nxt="$(next_window)"
+  elif [ "$retries" -lt "$MAX_RETRIES" ]; then
+    retries=$(( retries + 1 ))
+    nxt=$(( $(date +%s) + RETRY_SECS ))
+    log "retry $retries/$MAX_RETRIES scheduled for $(fmt_epoch "$nxt")"
+  else
+    retries=0
+    nxt="$(next_window)"
+    log "retries exhausted; next attempt at $(fmt_epoch "$nxt")"
+  fi
+  echo "$nxt" > "$STATE_FILE"
 done

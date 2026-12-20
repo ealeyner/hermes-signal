@@ -1,31 +1,267 @@
 #!/usr/bin/env python3
-"""TCP forwarder: LISTEN_IP:PORT -> 127.0.0.1:PORT. Chromium's DevTools server only
-binds loopback (and checks the Host header is an IP), so the container exposes it
-through this, passing bytes through untouched."""
-import asyncio, sys
+"""TCP forwarder for Chromium DevTools (CDP): LISTEN_IP:PORT -> 127.0.0.1:PORT.
 
-listen_ip, listen_port, dst_ip, dst_port = sys.argv[1], int(sys.argv[2]), sys.argv[3], int(sys.argv[4])
+Chromium's DevTools server only binds loopback (and checks the Host header is
+an IP), so the browser container exposes it through this forwarder.
 
-async def pipe(r, w):
+When HS_BROWSER_MANAGED=1 (the browser container entrypoint), this process also
+manages Chromium on demand:
+  * no Chromium process runs at idle (~10 MB instead of ~250+ MB)
+  * the first incoming CDP connection spawns Chromium with a fresh throwaway
+    profile in tmpfs and waits until DevTools is ready
+  * after HS_BROWSER_IDLE_SECS (default 300s) with zero active connections,
+    Chromium is terminated and its tmpfs profile is wiped
+  * if Hermes installs a newer Chromium build (hermes update), it is picked up
+    automatically on the next launch (or when idle between connections)
+"""
+import asyncio
+import glob
+import os
+import re
+import shutil
+import signal
+import sys
+import time
+
+listen_ip = sys.argv[1]
+listen_port = int(sys.argv[2])
+dst_ip = sys.argv[3]
+dst_port = int(sys.argv[4])
+
+MANAGED = os.environ.get("HS_BROWSER_MANAGED", "0") == "1"
+TOOLS = os.environ.get("HS_BROWSER_TOOLS", "/opt/hermes-tools")
+PROFILE = os.environ.get("HS_BROWSER_PROFILE", "/tmp/profile")
+IDLE_SECS = max(30, int(os.environ.get("HS_BROWSER_IDLE_SECS", "300")))
+
+_lock = asyncio.Lock()
+_proc = None
+_running_bin = None
+_active_conns = 0
+_last_activity = 0.0
+_stopping = False
+
+
+def log(msg: str) -> None:
+    print(f"browser: {msg}", flush=True)
+
+
+def _natural_key(path: str):
+    return [int(p) if p.isdigit() else p for p in re.split(r"(\d+)", path)]
+
+
+def newest_chrome() -> str | None:
+    dirs = sorted(glob.glob(os.path.join(TOOLS, "chromium-*")), key=_natural_key)
+    if not dirs:
+        return None
+    root = dirs[-1]
+    base_depth = root.rstrip(os.sep).count(os.sep)
+    for cur, subdirs, files in os.walk(root):
+        if cur.count(os.sep) - base_depth >= 3:
+            subdirs[:] = []
+        for name in ("chrome", "chrome-headless-shell"):
+            if name in files:
+                path = os.path.join(cur, name)
+                if os.access(path, os.X_OK):
+                    return path
+    return None
+
+
+async def _kill_chrome(reason: str) -> None:
+    global _proc, _running_bin
+    proc = _proc
+    _proc = None
+    _running_bin = None
+    if proc is not None and proc.returncode is None:
+        try:
+            os.killpg(proc.pid, signal.SIGTERM)
+        except ProcessLookupError:
+            pass
+        try:
+            await asyncio.wait_for(proc.wait(), timeout=5.0)
+        except asyncio.TimeoutError:
+            try:
+                os.killpg(proc.pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+            try:
+                await asyncio.wait_for(proc.wait(), timeout=2.0)
+            except asyncio.TimeoutError:
+                pass
+        log(reason)
+    shutil.rmtree(PROFILE, ignore_errors=True)
+
+
+def _chrome_cmd(bin_path: str) -> list[str]:
+    cmd = [
+        bin_path,
+        "--headless=new",
+        "--disable-gpu",
+        "--disable-dev-shm-usage",
+        "--no-first-run",
+        "--no-default-browser-check",
+        "--disable-component-update",
+        "--disable-background-networking",
+        "--disable-sync",
+        "--disable-extensions",
+        "--disable-default-apps",
+        "--metrics-recording-only",
+        "--disk-cache-size=16777216",
+        "--media-cache-size=16777216",
+        "--renderer-process-limit=2",
+        "--js-flags=--max-old-space-size=256",
+        f"--user-data-dir={PROFILE}",
+        "--remote-debugging-address=127.0.0.1",
+        f"--remote-debugging-port={dst_port}",
+    ]
+    proxy = os.environ.get("HTTPS_PROXY") or os.environ.get("https_proxy") or ""
+    if proxy:
+        cmd.extend([f"--proxy-server={proxy}", "--proxy-bypass-list=<-loopback>"])
+    cmd.append("about:blank")
+    return cmd
+
+
+async def _ensure_chrome_and_connect(*, _retried: bool = False):
+    """Ensure Chromium is running and return an open (reader, writer) to DevTools."""
+    global _proc, _running_bin, _last_activity
+    if not MANAGED:
+        return await asyncio.open_connection(dst_ip, dst_port)
+
+    async with _lock:
+        if _stopping:
+            raise ConnectionRefusedError("browser shutting down")
+
+        latest = newest_chrome()
+        if not latest:
+            log(f"no Chromium under {TOOLS} yet (Hermes installs it on first start)")
+            raise ConnectionRefusedError("no Chromium binary installed")
+
+        # If a newer Chromium was installed and nobody else is attached, upgrade cleanly.
+        if _proc is not None and _proc.returncode is None and _running_bin != latest and _active_conns <= 1:
+            await _kill_chrome("newer Chromium installed; restarting")
+
+        if _proc is None or _proc.returncode is not None:
+            if _proc is not None:
+                await _kill_chrome("previous chromium exited; restarting")
+            shutil.rmtree(PROFILE, ignore_errors=True)
+            os.makedirs(PROFILE, exist_ok=True)
+            log(f"starting on demand: {latest}")
+            _proc = await asyncio.create_subprocess_exec(
+                *_chrome_cmd(latest),
+                start_new_session=True,
+            )
+            _running_bin = latest
+            _last_activity = time.monotonic()
+
+            deadline = time.monotonic() + 25.0
+            last_err = None
+            while time.monotonic() < deadline:
+                if _proc.returncode is not None:
+                    rc = _proc.returncode
+                    await _kill_chrome(f"chromium exited during startup (rc={rc})")
+                    raise ConnectionRefusedError(f"chromium exited {rc}")
+                try:
+                    return await asyncio.open_connection(dst_ip, dst_port)
+                except OSError as exc:
+                    last_err = exc
+                    await asyncio.sleep(0.1)
+            await _kill_chrome("chromium did not open DevTools within 25s")
+            raise ConnectionRefusedError(f"DevTools timeout: {last_err}")
+
+    # Chromium is already running; connect without holding the launch lock.
+    try:
+        return await asyncio.open_connection(dst_ip, dst_port)
+    except OSError:
+        if _retried:
+            raise
+        # Chrome may have just died or closed DevTools; restart once through the launch lock.
+        async with _lock:
+            if _proc is not None:
+                await _kill_chrome("chromium unreachable; relaunching")
+        return await _ensure_chrome_and_connect(_retried=True)
+
+
+async def pipe(r: asyncio.StreamReader, w: asyncio.StreamWriter) -> None:
+    global _last_activity
     try:
         while data := await r.read(65536):
-            w.write(data); await w.drain()
+            _last_activity = time.monotonic()
+            w.write(data)
+            await w.drain()
     except Exception:
         pass
     finally:
-        try: w.close()
-        except Exception: pass
+        try:
+            w.close()
+        except Exception:
+            pass
 
-async def handle(cr, cw):
+
+async def handle(cr: asyncio.StreamReader, cw: asyncio.StreamWriter) -> None:
+    global _active_conns, _last_activity
+    _active_conns += 1
+    _last_activity = time.monotonic()
     try:
-        ur, uw = await asyncio.open_connection(dst_ip, dst_port)
-    except Exception:
-        cw.close(); return
-    await asyncio.gather(pipe(cr, uw), pipe(ur, cw))
+        try:
+            ur, uw = await _ensure_chrome_and_connect()
+        except Exception:
+            cw.close()
+            return
+        await asyncio.gather(pipe(cr, uw), pipe(ur, cw))
+    finally:
+        _active_conns = max(0, _active_conns - 1)
+        _last_activity = time.monotonic()
 
-async def main():
+
+async def idle_reaper() -> None:
+    while not _stopping:
+        await asyncio.sleep(15)
+        if _proc is None:
+            continue
+        if _proc.returncode is not None:
+            async with _lock:
+                if _proc is not None and _proc.returncode is not None:
+                    await _kill_chrome(f"reaped exited chromium (rc={_proc.returncode})")
+            continue
+        if _active_conns == 0 and (time.monotonic() - _last_activity) >= IDLE_SECS:
+            async with _lock:
+                if _proc is not None and _active_conns == 0 and (time.monotonic() - _last_activity) >= IDLE_SECS:
+                    await _kill_chrome(f"idle for {IDLE_SECS}s; stopped chromium and cleared profile")
+
+
+async def main() -> None:
+    global _stopping
+    loop = asyncio.get_running_loop()
+    stop_event = asyncio.Event()
+
+    def _on_signal() -> None:
+        global _stopping
+        _stopping = True
+        stop_event.set()
+
+    for sig in (signal.SIGTERM, signal.SIGINT):
+        try:
+            loop.add_signal_handler(sig, _on_signal)
+        except NotImplementedError:
+            pass
+
     srv = await asyncio.start_server(handle, listen_ip, listen_port)
-    async with srv:
-        await srv.serve_forever()
+    if MANAGED:
+        log(f"listening on {listen_ip}:{listen_port} (on-demand Chromium, idle timeout {IDLE_SECS}s)")
+    reaper = asyncio.create_task(idle_reaper()) if MANAGED else None
+    try:
+        async with srv:
+            await stop_event.wait()
+    finally:
+        _stopping = True
+        if reaper is not None:
+            reaper.cancel()
+            try:
+                await reaper
+            except asyncio.CancelledError:
+                pass
+        if MANAGED:
+            async with _lock:
+                await _kill_chrome("shutting down chromium")
+
 
 asyncio.run(main())

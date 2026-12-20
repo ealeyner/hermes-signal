@@ -1,43 +1,12 @@
 #!/bin/bash
-# PID 1 child of the browser container Hermes's Chromium,
-# run with its OWN sandbox on (the seccomp profile allows the namespaces it needs),
-# a throwaway profile in tmpfs, nothing of Hermes's mounted but the browser binaries
-# (read-only), and the DevTools port exposed to the hermes container only.
+# PID 1 child of the browser container: exposes DevTools (CDP) on port 9222 and
+# launches Hermes's Chromium on demand with its OWN sandbox on (the seccomp
+# profile allows the namespaces it needs), a throwaway profile in tmpfs, and
+# none of Hermes's files. Stops Chromium after an idle timeout so it sits at
+# ~10 MB instead of ~250+ MB when unused.
 set -uo pipefail
-TOOLS="${HS_BROWSER_TOOLS:-/opt/hermes-tools}"
-PROFILE=/tmp/profile
+export HS_BROWSER_MANAGED=1
+export HS_BROWSER_TOOLS="${HS_BROWSER_TOOLS:-/opt/hermes-tools}"
+export HS_BROWSER_IDLE_SECS="${HS_BROWSER_IDLE_SECS:-300}"
 LISTEN_IP="${HS_BROWSER_IP:-0.0.0.0}"
-child=; fwd=
-trap '[ -n "$child" ] && kill -TERM "$child" 2>/dev/null; [ -n "$fwd" ] && kill "$fwd" 2>/dev/null; exit 0' TERM INT
-
-newest_chrome() {
-  local c
-  # newest Chromium Hermes has installed (directory names carry the build number)
-  c="$(ls -d "$TOOLS"/chromium-*/ 2>/dev/null | sort -V | tail -n 1)"
-  [ -n "$c" ] && find "$c" -maxdepth 3 -type f \( -name chrome -o -name chrome-headless-shell \) 2>/dev/null | head -n 1
-}
-
-python3 -I /opt/hermes-signal/bin/cdp-forward "$LISTEN_IP" 9222 127.0.0.1 9223 &
-fwd=$!
-
-while :; do
-  bin="$(newest_chrome)"
-  if [ -z "$bin" ]; then
-    echo "browser: no Chromium under $TOOLS yet (Hermes installs it on first start); waiting"
-    sleep 10; continue
-  fi
-  rm -rf "$PROFILE"; mkdir -p "$PROFILE"
-  echo "browser: starting $bin"
-  proxy_args=()
-  [ -n "${HTTPS_PROXY:-}" ] && proxy_args=(--proxy-server="$HTTPS_PROXY" --proxy-bypass-list="<-loopback>")
-  "$bin" --headless=new --disable-gpu --disable-dev-shm-usage --no-first-run --no-default-browser-check \
-    --user-data-dir="$PROFILE" --remote-debugging-address=127.0.0.1 --remote-debugging-port=9223 \
-    "${proxy_args[@]}" about:blank &
-  child=$!
-  # Relaunch if Hermes has since installed a newer Chromium (hermes update).
-  while kill -0 "$child" 2>/dev/null; do
-    sleep 30 & wait $!
-    [ "$(newest_chrome)" != "$bin" ] && { echo "browser: newer Chromium installed; restarting"; kill "$child" 2>/dev/null; break; }
-  done
-  wait "$child" 2>/dev/null; echo "browser: chromium exited; restarting in 3s"; child=; sleep 3
-done
+exec python3 -I /opt/hermes-signal/bin/cdp-forward "$LISTEN_IP" 9222 127.0.0.1 9223

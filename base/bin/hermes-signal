@@ -10,6 +10,7 @@
 #   hermes-signal doctor                             end-to-end checks, incl. the lockdown
 #   hermes-signal logs [signal|gateway|browser|bootstrap|autoupdate]
 #   hermes-signal restart [signal|gateway|browser|autoupdate|all]
+#   hermes-signal update                             update Hermes now (suspends services during update)
 #   hermes-signal upgrade                            pull the newest published images and recreate the containers
 #   hermes-signal reset                              forget the local Signal link
 set -uo pipefail
@@ -107,11 +108,14 @@ cmd_doctor() {
   check "gateway RUNNING" "gwctl status hermes-gateway | grep -q RUNNING" "hermes-signal logs gateway (exit 78 = no platform configured yet)"
   gpid="$(gwctl pid hermes-gateway 2>/dev/null)"
   check "gateway process has HTTPS_PROXY" "$H sh -c \"tr '\\0' '\\n' < /proc/$gpid/environ | grep -qiE '^https_proxy=.+'\"" "container was created without proxy env; hermes-containers up"
-  if gwctl status hermes-autoupdate 2>/dev/null | grep -q RUNNING; then
-    local nx; nx="$(cat "$HERMES_HOME/.kit-autoupdate-next" 2>/dev/null)"
-    [[ "$nx" =~ ^[0-9]+$ ]] && echo "        auto-update (12 h): on, next attempt $(date -u -d "@$nx" +%FT%TZ 2>/dev/null || echo "epoch $nx")"
+  local apid=""
+  [ -f "$HS_AUTOUPDATE_PID" ] && apid="$(cat "$HS_AUTOUPDATE_PID" 2>/dev/null || true)"
+  if [[ "$apid" =~ ^[0-9]+$ ]] && kill -0 "$apid" 2>/dev/null; then
+    local nx tz="${HERMES_KIT_AUTOUPDATE_TZ:-America/Los_Angeles}"
+    nx="$(cat "$HS_AUTOUPDATE_DIR/next" 2>/dev/null || true)"
+    [[ "$nx" =~ ^[0-9]+$ ]] && echo "        auto-update (01:00 PT): on, next attempt $(TZ="$tz" date -d "@$nx" '+%Y-%m-%d %H:%M %Z' 2>/dev/null || echo "epoch $nx")"
   else
-    echo "        auto-update (12 h): off (kit arg autoUpdate=false)"
+    echo "        auto-update (01:00 PT): off (kit arg autoUpdate=false, or daemon not running)"
   fi
   check "TLS to github.com through the proxy (update path)" "$H curl -fsS -o /dev/null --max-time 10 https://api.github.com" "check the kit network policy"
   echo "Signal"
@@ -130,7 +134,7 @@ cmd_logs() {
     browser)    exec docker logs --tail 100 -f "$HS_BROWSER_CTR" ;;
     gateway)    tail -n 100 -F "$d/supervisor/gateway.log" ;;
     bootstrap)  tail -n 100 -F "$d/kit-bootstrap.log" ;;
-    autoupdate) tail -n 100 -F "$d/supervisor/autoupdate.log" ;;
+    autoupdate) tail -n 100 -F "$HS_AUTOUPDATE_DIR/autoupdate.log" ;;
     *) die "logs: signal|gateway|browser|bootstrap|autoupdate" ;;
   esac
 }
@@ -141,12 +145,19 @@ cmd_restart() {
     signal)     docker restart "$HS_SIGNAL_CTR" >/dev/null ;;
     browser)    docker restart "$HS_BROWSER_CTR" >/dev/null ;;
     gateway)    gwctl restart hermes-gateway ;;
-    autoupdate) gwctl restart hermes-autoupdate ;;
+    autoupdate)
+      if [ -f "$HS_AUTOUPDATE_PID" ]; then
+        kill "$(cat "$HS_AUTOUPDATE_PID" 2>/dev/null)" 2>/dev/null || true
+        sleep 1
+      fi
+      setsid -f /opt/hermes-signal/bin/hermes-autoupdate daemon >/dev/null 2>&1 </dev/null
+      echo "hermes-autoupdate restarted" ;;
     all)        docker restart "$HS_SIGNAL_CTR" "$HS_BROWSER_CTR" >/dev/null; gwctl restart hermes-gateway ;;
     *) die "restart: signal|gateway|browser|autoupdate|all" ;;
   esac
 }
 
+cmd_update()  { exec /opt/hermes-signal/bin/hermes-autoupdate --now; }
 cmd_upgrade() { exec /opt/hermes-signal/bin/hermes-containers upgrade; }
 
 cmd_reset() {
@@ -165,7 +176,8 @@ case "${1:-}" in
   doctor)     cmd_doctor ;;
   logs)       shift; cmd_logs "$@" ;;
   restart)    shift; cmd_restart "$@" ;;
+  update)     shift; cmd_update "$@" ;;
   upgrade)    shift; cmd_upgrade "$@" ;;
   reset)      cmd_reset ;;
-  *) sed -n '2,15p' "$0" | sed 's/^# \{0,1\}//'; exit 2 ;;
+  *) sed -n '2,16p' "$0" | sed 's/^# \{0,1\}//'; exit 2 ;;
 esac

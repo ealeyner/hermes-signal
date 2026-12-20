@@ -6,7 +6,7 @@
 
 An always-on [Hermes Agent](https://hermes-agent.nousresearch.com/) you can text on **Signal**, as a [Docker Sandboxes](https://docs.docker.com/ai/sandboxes/) kit. It runs locally or in the cloud, keeps itself up to date, uses Docker AI Models (no personal API keys in the sandbox), and runs Hermes, signal-cli and Chromium in separate locked-down containers.
 
-- **Hermes that updates itself.** A normal git checkout on a persistent volume; `hermes update --yes` runs every 12 hours and the gateway restarts on the new code.
+- **Hermes that updates itself.** A normal git checkout on a persistent volume; `hermes update --yes` runs daily at 01:00 Pacific, briefly suspending services during the update so it fits in a 2 GB sandbox.
 - **Signal that works.** signal-cli 0.14 (Java 25, arm64 libsignal included), linked as a secondary device, in its own container.
 - **No personal keys.** Models come from Docker AI Models via the `docker/inference` mixin, which the kit set bundles. The sandbox holds none of your provider keys.
 - **Isolated by default.** Hermes, signal-cli and Chromium each get their own image and a read-only, capability-free, non-root container, firewalled to the sandbox proxy. The Signal keys aren't in the agent's reach. [Details below](#isolation-hermes-signal-and-the-browser-in-separate-containers).
@@ -53,15 +53,15 @@ The agent can be prompt-injected (any agent with a terminal and a chat channel c
 │                                                                                        │
 │  ┌ hs-hermes ────────────┐ http://signal:8080 ┌ hs-signal ─────────┐                   │
 │  │ Hermes gateway, TUI,  │ ─────────────────▶ │ signal-cli daemon  │                   │
-│  │ cron, auto-update     │                    │ uid 1001; owns the │                   │
+│  │ cron                  │                    │ uid 1001; owns the │                   │
 │  │ ~/.hermes + workspace │                    │ identity keys, on  │                   │
 │  └───────────┬───────────┘                    │ the sandbox disk   │                   │
 │              │ DevTools (CDP) :9222           └────────────────────┘                   │
 │  ┌ hs-browser ▼──────────┐                                                             │
-│  │ Chromium, its OWN     │   all three: read-only rootfs · no capabilities ·           │
-│  │ sandbox on, throwaway │   no-new-privileges · pids/memory limits · non-root         │
-│  │ profile, none of      │   egress: ONLY the sandbox proxy (host firewall rules), so  │
-│  │ Hermes's files        │   the sandbox network policy and credential injection apply │
+│  │ Chromium (on-demand,  │   all three: read-only rootfs · no capabilities ·           │
+│  │ stops after 5m idle), │   no-new-privileges · pids/memory limits · non-root         │
+│  │ own sandbox on, none  │   egress: ONLY the sandbox proxy (host firewall rules), so  │
+│  │ of Hermes's files     │   the sandbox network policy and credential injection apply │
 │  └───────────────────────┘                                                             │
 └────────────────────────────────────────────────────────────────────────────────────────┘
 ```
@@ -93,7 +93,7 @@ Pass with `--kit-arg hermes-signal.<name>=<value>`.
 
 | Argument | Default | |
 |---|---|---|
-| `autoUpdate` | `true` | run `hermes update --yes` every 12 hours |
+| `autoUpdate` | `true` | run `hermes update --yes` daily at 01:00 Pacific, suspending services during the update |
 | `channel` | `stable` | Hermes release channel for the first install (`main` runs the upstream installer instead of the baked-in seed) |
 | `browser` | `true` | include Hermes's Chromium (`false` runs the upstream installer without it) |
 | `skillsRepo`, `skillsRef` | empty | an [agentskills.io](https://agentskills.io) repo mounted into Hermes and fast-forwarded on each start if clean |
@@ -102,7 +102,7 @@ Pass with `--kit-arg hermes-signal.<name>=<value>`.
 
 | Task | Command |
 |---|---|
-| Update Hermes now | `hermes update` (or wait; it runs every 12 h) · `hermes update --check` |
+| Update Hermes now | `hermes-signal update` (suspends services during the update; runs automatically at 01:00 PT) · `hermes update --check` |
 | Follow `main` | `hermes update --set-channel main` |
 | Status / logs | `hermes-signal status` · `hermes-signal logs gateway\|signal\|browser\|bootstrap\|autoupdate` |
 | Restart | `hermes gateway restart` · `hermes-signal restart signal\|browser\|gateway\|all` |
@@ -117,7 +117,7 @@ Pass with `--kit-arg hermes-signal.<name>=<value>`.
 
 | What | How | Cadence |
 |---|---|---|
-| Hermes in a running sandbox | `hermes-autoupdate` runs `hermes update --yes`; the gateway exits 75 and supervisord relaunches it on the new code | every 12 h; retries hourly after a failure |
+| Hermes in a running sandbox | admin-plane `hermes-autoupdate` checks for a new release, then suspends browser, signal-cli and gateway while `hermes update --yes` runs inside `hs-hermes` and brings them back up | daily at 01:00 PT (retries hourly up to 2× on failure) |
 | Published images | `.github/workflows/publish.yml`: latest Hermes release → rebuild on the current `sbx/shell` digest → smoke test on amd64 and arm64 → publish → `kit-tck validate` | every 12 h (05:23 and 17:23 UTC), on pushes, on demand |
 
 Four Docker Hub repos: `mcavage/hermes-signal` (the kit set to run: workload + `docker/inference`), `mcavage/hermes-signal-workload` (the workload kit it's built from), `mcavage/hermes-signal-base` (the workload image the sandbox itself runs) and `mcavage/hermes-signal-runtime` (the three container images, tagged `hermes`, `signal` and `browser`). Tags: `latest`, `YYYYMMDD`, the version, and `fp-<hash>` (a fingerprint of the Hermes release, base digest and repo files; unchanged inputs mean no publish). A Hermes release that breaks the kit stops the publish.

@@ -7,6 +7,14 @@ set -euo pipefail
 HS_SIGNAL_DATA="${HS_SIGNAL_DATA:-/data/signal-cli}"
 SIGNAL_CLI=/opt/signal-cli/bin/signal-cli
 
+# Keep signal-cli lean on 2 GB sandboxes: signal-cli's actual Java heap stays
+# ~35 MB, while default C2 JIT + 240 MB reserved code cache + glibc per-thread
+# malloc arenas otherwise push RSS to ~285 MB.
+export MALLOC_ARENA_MAX="${MALLOC_ARENA_MAX:-2}"
+if [[ "${SIGNAL_CLI_OPTS:-} ${JAVA_TOOL_OPTIONS:-}" != *-Xmx* ]]; then
+  export SIGNAL_CLI_OPTS="${SIGNAL_CLI_OPTS:+$SIGNAL_CLI_OPTS }-Xms16m -Xmx128m -XX:+UseSerialGC -XX:TieredStopAtLevel=1 -XX:ReservedCodeCacheSize=32m -XX:MaxHeapFreeRatio=20 -XX:MinHeapFreeRatio=10 -Xss256k"
+fi
+
 # signal-cli (Java) ignores the proxy environment variables, so derive the JVM
 # proxy settings from HTTPS_PROXY when JAVA_TOOL_OPTIONS doesn't carry them.
 # Signal's own hosts use a private CA that signal-cli pins; the sandbox proxy

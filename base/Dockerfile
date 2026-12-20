@@ -22,7 +22,7 @@ RUN apt-get update \
  && apt-get install -y --no-install-recommends -o DPkg::Lock::Timeout=120 qrencode ca-certificates \
  && rm -rf /var/lib/apt/lists/*
 
-COPY --chmod=0755 bin/hermes bin/hermes-bootstrap bin/hermes-containers bin/hermes-services \
+COPY --chmod=0755 bin/hermes bin/hermes-autoupdate bin/hermes-bootstrap bin/hermes-containers bin/hermes-services \
      bin/hermes-signal bin/hermes-signal-lib /opt/hermes-signal/bin/
 COPY etc/profile.sh etc/seccomp-chromium.json /etc/hermes-signal/
 # Where docker/inference's Hermes adapter looks for Hermes's Python (see the file).

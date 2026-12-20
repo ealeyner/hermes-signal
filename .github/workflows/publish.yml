@@ -7,7 +7,7 @@ name: publish
 #
 # The base image carries the current stable Hermes as a seed (/opt/hermes-seed).
 # A new sandbox copies it into its ~/.hermes volume, where Hermes owns it and
-# updates itself with `hermes update` (every 12 h, in-sandbox; see
+# updates itself with `hermes update` (daily at 01:00 PT, suspending services; see
 # base/bin/hermes-autoupdate). This workflow refuses to publish if the newest
 # Hermes breaks the kit.
 #

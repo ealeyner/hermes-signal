@@ -17,7 +17,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
  && install -d -o 1000 -g 1000 /home/agent /home/agent/.hermes /home/agent/workspace /home/agent/.cache /home/agent/.config /home/agent/.local \
  && chmod 1777 /tmp
 
-COPY --chmod=0755 bin/hermes bin/hermes-container-entry bin/hermes-autoupdate bin/hermes-gateway-run \
+COPY --chmod=0755 bin/hermes bin/hermes-container-entry bin/hermes-gateway-run \
      bin/hermes-bootstrap bin/hermes-skills-sync bin/hermes-signal-lib /opt/hermes-signal/bin/
 COPY etc/supervisord-hermes.conf etc/profile.sh /etc/hermes-signal/
 # Where docker/inference's Hermes adapter looks for Hermes's Python (see the file).

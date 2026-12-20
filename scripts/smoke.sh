@@ -38,7 +38,8 @@ need "signal account lookup parses accounts.json" test "$out" = "+15551234567"
 echo "== workload image: first create seeds the volume"
 out="$(docker run --rm --entrypoint bash "$workload" -c 'hermes-bootstrap 2>&1')"; echo "$out"
 need "bootstrap used the seed baked into the image" grep -q '^Seeded:' <<<"$out"
-need "admin scripts are present" docker run --rm --entrypoint bash "$workload" -c 'for f in hermes-containers hermes-services hermes-signal; do bash -n /opt/hermes-signal/bin/$f; done'
+need "admin scripts are present" docker run --rm --entrypoint bash "$workload" -c 'for f in hermes-containers hermes-services hermes-signal hermes-autoupdate; do bash -n /opt/hermes-signal/bin/$f; done'
+need "autoupdate computes next 01:00 PT window" docker run --rm --entrypoint bash "$workload" -c 'out="$(/opt/hermes-signal/bin/hermes-autoupdate --next)"; echo "$out"; grep -Eq "^[0-9]+ [0-9]{4}-[0-9]{2}-[0-9]{2} 01:00:00 P[SD]T$" <<<"$out"'
 cid="$(docker create "$workload")"; mkdir -p "$tmp/home"
 docker cp "$cid:/opt/hermes-seed/." "$tmp/home/"; docker rm "$cid" >/dev/null
 chmod -R a+rwX "$tmp/home"
@@ -50,14 +51,13 @@ docker run -d --name smoke-hermes "${RO[@]}" -v "$tmp/home:/home/agent/.hermes" 
 status=""
 for _ in $(seq 1 30); do
   status="$(docker exec smoke-hermes supervisorctl -c /etc/hermes-signal/supervisord-hermes.conf status 2>/dev/null || true)"
-  grep -Eq '^hermes-autoupdate +RUNNING' <<<"$status" && break; sleep 2
+  grep -Eq '^hermes-gateway +(RUNNING|STARTING|EXITED|BACKOFF)' <<<"$status" && break; sleep 2
 done
 echo "$status"
 version="$(docker exec smoke-hermes hermes --version 2>&1 | head -n1)"; echo "installed: $version"
 if [ -n "$expect" ] && ! grep -qF "${expect#v}" <<<"$version"; then
   echo "::warning::latest release is $expect but the seeded Hermes reports: $version"
 fi
-need "hermes-autoupdate RUNNING" grep -Eq '^hermes-autoupdate +RUNNING' <<<"$status"
 need "hermes-gateway supervised" grep -Eq '^hermes-gateway +(RUNNING|STARTING|EXITED|BACKOFF)' <<<"$status"
 need "telemetry question answered (off)" grep -q '^telemetry:' "$tmp/home/config.yaml"
 need "gateway run --external-supervisor exists" grep -q -- '--external-supervisor' <<<"$(docker exec smoke-hermes hermes gateway run --help 2>&1)"
@@ -75,6 +75,7 @@ missing="$("${BR[@]}" "ldd $chrome 2>&1 | grep -c 'not found' || true")"
 need "no unresolved shared libraries" test "$missing" = 0
 need "chrome --version runs" "${BR[@]}" "$chrome --version"
 need "cdp-forward is valid Python" "${BR[@]}" "python3 -c \"import ast; ast.parse(open('/opt/hermes-signal/bin/cdp-forward').read())\""
+need "browser entrypoint syntax is valid" "${BR[@]}" "bash -n /opt/hermes-signal/bin/browser-container-entry"
 # Chromium with its own sandbox on needs the user namespaces the seccomp profile allows; some CI hosts
 # (AppArmor-restricted userns) refuse them, so this is reported, not enforced (the sandbox check does it).
 if docker run --rm --cap-drop ALL --security-opt no-new-privileges --security-opt "seccomp=$here/../base/etc/seccomp-chromium.json" \

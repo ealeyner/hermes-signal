@@ -27,7 +27,7 @@ args:
   autoUpdate:
     default: "true"
     enum: ["true", "false"]
-    description: Run `hermes update --yes` about every 12 hours inside the sandbox
+    description: Run `hermes update --yes` daily at 01:00 Pacific, suspending services during the update
     env: HERMES_KIT_AUTOUPDATE
   hermesImage:
     default: docker.io/mcavage/hermes-signal-runtime:hermes
@@ -68,12 +68,13 @@ provides: ["hermes-signal@2.0.0", "hermes-agent@2.0.0"]
 capabilities:
   - type: com.docker.sandbox/sbx@1
 
-  # The installer builds Python/Node environments; the web-UI build alone gets
-  # OOM-killed at 2 GB. 4 GB is the practical floor.
+  # Sized to fit the 2 GB "Included" cloud shape (on-demand Chromium, tuned
+  # signal-cli JVM, and a 01:00 PT update window that suspends services while
+  # `hermes update` runs).
   - type: com.docker.sandbox/resources@1
     config:
       cpu: 2
-      memory: 4g
+      memory: 2g
 
   # All Hermes state AND code. Local sandboxes keep this volume across
   # `sbx rm` + re-create under the same name; cloud sandboxes keep it as part
@@ -206,9 +207,10 @@ capabilities:
           a different container (`http://signal:8080`) and Chromium in another;
           neither's data is reachable from here, and you shouldn't try.
         - Hermes lives in `~/.hermes` (code at `~/.hermes/hermes-agent`, a git
-          checkout owned by `agent`). It updates with `hermes update` (also run
-          automatically about every 12 hours unless the kit arg `autoUpdate` is
-          false); the supervised gateway restarts itself on the new code. Use
+          checkout owned by `agent`). The admin plane updates it daily at
+          01:00 Pacific (unless the kit arg `autoUpdate` is false), briefly
+          suspending services during the update; use `hermes-signal update`
+          from the sandbox admin shell to update on demand. Use
           `hermes gateway restart`; never start a second gateway with
           `hermes gateway run` or `nohup`.
         - Linking Signal, the allowlist and diagnostics (`hermes-signal ...`) are
