@@ -12,7 +12,14 @@ set -euo pipefail
 workload="${1:?usage: smoke.sh <workload> <hermes> <signal> <browser> [expected-hermes-release]}"
 hermes="${2:?}"; signal="${3:?}"; browser="${4:?}"; expect="${5:-}"
 here="$(cd "$(dirname "$0")" && pwd)"
-tmp="$(mktemp -d)"; trap 'docker rm -f smoke-hermes >/dev/null 2>&1 || true; rm -rf "$tmp"' EXIT
+tmp="$(mktemp -d)"
+# Files the containers created are owned by uid 1000, not the CI user: remove them as root in a container.
+cleanup() {
+  docker rm -f smoke-hermes >/dev/null 2>&1 || true
+  docker run --rm -u root -v "$tmp:/t" --entrypoint sh "$workload" -c 'rm -rf /t/home' >/dev/null 2>&1 || true
+  rm -rf "$tmp" 2>/dev/null || true
+}
+trap cleanup EXIT
 
 need() {
   local msg="$1"; shift
