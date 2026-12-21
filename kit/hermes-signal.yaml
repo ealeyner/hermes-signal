@@ -133,6 +133,7 @@ capabilities:
           - registry-1.docker.io:443
           - auth.docker.io:443
           - production.cloudflare.docker.com:443
+          - production.cloudfront.docker.com:443
           - "*.r2.cloudflarestorage.com:443"
 
   # No credential@1 entries on purpose: the sandbox holds none of your own provider
