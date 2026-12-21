@@ -2,8 +2,12 @@
 # One-command setup for a 24/7 hermes-signal Cloud Sandbox + nightly root-VM
 # rotation schedule.
 #
-# Validates prerequisites and resolves credentials UP FRONT before creating any
-# cloud volume, sandbox, or schedule.
+# Runs in clear steps:
+#   1. Preflight checks (sbx CLI, cloud login, flags, rotator PAT if enabled)
+#   2. Persistent cloud volume + cloud sandbox launch
+#   3. Wait for DHI containers to pull and start (`hermes-containers ensure`)
+#   4. Verify lockdown & health (`hermes-signal doctor`, quiet summary)
+#   5. Configure nightly root-VM rotator schedule (unless --no-rotator)
 #
 # Usage:
 #   scripts/setup-cloud.sh [options]
@@ -23,8 +27,7 @@
 #   --update-tz TZ        IANA timezone for updates (default: America/Los_Angeles)
 #   --no-rotator          Skip setting up the nightly root-VM rotator schedule
 #                         (enabled by default, 30 min after --update-time)
-#   --no-wait             Return immediately after sandbox create without waiting
-#                         for the first-boot container image pulls to finish
+#   --no-wait             Return after sandbox create without waiting for containers/doctor
 #   --dry-run             Print commands without executing
 set -euo pipefail
 
@@ -45,17 +48,18 @@ WAIT_READY=1
 DRY_RUN=0
 DETECTED_USER_SRC=""
 
-die() { echo "setup-cloud: $*" >&2; exit 1; }
+die()  { echo "setup-cloud: $*" >&2; exit 1; }
+step() { printf '\n[%s/%s] %s\n' "$1" "$2" "$3"; }
+ok()   { printf '  ✓ %s\n' "$*"; }
+note() { printf '  • %s\n' "$*"; }
 
-# Auto-detect the signed-in Docker username from ~/.docker/config.json or
-# Docker's credential helpers. Deliberately does NOT auto-grab a Docker Desktop
-# CLI PAT (those are repo-scoped and lack `sandbox:use`); the rotator should
-# receive a least-privilege PAT with "No repository access" + "Allow Cloud Sandboxes access".
+# Auto-detect the signed-in Docker username from ~/.docker/config.json, Docker
+# credential helpers, or macOS Keychain (metadata-only, never triggers a popup).
 detect_docker_user() {
-  command -v python3 >/dev/null 2>&1 || return 0
   local cfg="${DOCKER_CONFIG:-$HOME/.docker}/config.json"
   local out u="" src=""
-  out="$(python3 - "$cfg" <<'PY' 2>/dev/null || true
+  if command -v python3 >/dev/null 2>&1; then
+    out="$(python3 - "$cfg" <<'PY' 2>/dev/null || true
 import base64, json, os, shutil, subprocess, sys
 
 cfg_path = sys.argv[1]
@@ -127,16 +131,15 @@ for srv in servers + list(auths.keys()):
             pass
 PY
 )"
-  {
-    IFS= read -r u || true
-    IFS= read -r src || true
-  } <<<"$out"
-  if [ -z "${DOCKER_USERNAME:-}" ] && [ -n "$u" ]; then
-    DOCKER_USERNAME="$u"
-    DETECTED_USER_SRC="$src"
+    {
+      IFS= read -r u || true
+      IFS= read -r src || true
+    } <<<"$out"
+    if [ -z "${DOCKER_USERNAME:-}" ] && [ -n "$u" ]; then
+      DOCKER_USERNAME="$u"
+      DETECTED_USER_SRC="$src"
+    fi
   fi
-  # macOS fallback (works even with standalone `sbx` and no Docker Desktop /
-  # docker-credential-* installed; metadata-only lookup, never prompts Keychain).
   if [ -z "${DOCKER_USERNAME:-}" ] && command -v security >/dev/null 2>&1; then
     u="$(security find-internet-password -s index.docker.io 2>/dev/null \
       | sed -n 's/^[[:space:]]*"acct"<blob>="\([^"]*\)"/\1/p' | head -n1 || true)"
@@ -166,13 +169,12 @@ while [ "$#" -gt 0 ]; do
     --no-wait)        WAIT_READY=0; shift ;;
     --dry-run)        DRY_RUN=1; shift ;;
     -h|--help)
-      sed -n '2,30p' "$0" | sed 's/^# \{0,1\}//'
+      sed -n '2,32p' "$0" | sed 's/^# \{0,1\}//'
       exit 0 ;;
     *) die "unknown option: $1 (see --help)" ;;
   esac
 done
 
-# --- Preflight: validate everything BEFORE creating any cloud resources ---
 case "$SIGNAL_MODE" in
   note-to-self|all) ;;
   *) die "--signal-mode must be 'note-to-self' or 'all' (got '$SIGNAL_MODE')" ;;
@@ -185,9 +187,14 @@ up_m=$((10#${BASH_REMATCH[2]}))
 rot_total=$(( (up_h * 60 + up_m + 30) % 1440 ))
 ROTATE_TIME="$(printf '%02d:%02d' $((rot_total / 60)) $((rot_total % 60)))"
 
+# --- Step 1: Preflight (validate everything BEFORE provisioning) ---
+step 1 "?" "Preflight checks"
 if [ "$DRY_RUN" != 1 ]; then
   command -v sbx >/dev/null 2>&1 || die "sbx CLI not found (install from https://docs.docker.com/sandboxes-cli/install/)"
   sbx --cloud ls >/dev/null 2>&1 || die "not signed in to Docker Cloud Sandboxes (run: sbx login)"
+  ok "sbx CLI & cloud login verified"
+else
+  note "dry-run mode (no cloud resources will be created)"
 fi
 
 if [ "$WITH_ROTATOR" = 1 ]; then
@@ -195,11 +202,11 @@ if [ "$WITH_ROTATOR" = 1 ]; then
   if [ "$DRY_RUN" != 1 ]; then
     if [ -z "${DOCKER_USERNAME:-}" ] || [ -z "${DOCKER_PAT:-}" ]; then
       if [ -r /dev/tty ] && [ -w /dev/tty ]; then
-        echo "Preflight: nightly root-VM rotator ('rotate-${SANDBOX_NAME}' at ${ROTATE_TIME} ${UPDATE_TZ}) needs a least-privilege Docker PAT."
-        echo "  Create one at: https://app.docker.com/settings/personal-access-tokens"
-        echo "  Scope: \"No repository access\" + \"Allow Cloud Sandboxes access\" (sandbox:use)"
-        [ -n "${DOCKER_USERNAME:-}" ] && echo "  Docker username: ${DOCKER_USERNAME} (detected from ${DETECTED_USER_SRC:-env})"
-        [ "$ROTATOR_EXPLICIT" = 0 ] && echo "  Press Enter with an empty token to skip the rotator and still create the sandbox."
+        note "Nightly root-VM rotator ('rotate-${SANDBOX_NAME}' at ${ROTATE_TIME} ${UPDATE_TZ}) needs a least-privilege Docker PAT."
+        note "Create one at: https://app.docker.com/settings/personal-access-tokens"
+        note "Scope: \"No repository access\" + \"Allow Cloud Sandboxes access\" (sandbox:use)"
+        [ -n "${DOCKER_USERNAME:-}" ] && ok "Docker username: ${DOCKER_USERNAME} (${DETECTED_USER_SRC:-env})"
+        [ "$ROTATOR_EXPLICIT" = 0 ] && note "Press Enter with an empty token to skip the rotator and still create the sandbox."
         if [ -z "${DOCKER_USERNAME:-}" ]; then
           read -r -p "  Docker username: " DOCKER_USERNAME </dev/tty
         fi
@@ -214,14 +221,23 @@ if [ "$WITH_ROTATOR" = 1 ]; then
         if [ "$ROTATOR_EXPLICIT" = 1 ]; then
           die "DOCKER_USERNAME and DOCKER_PAT are required for --with-rotator"
         fi
-        echo "Preflight: skipping rotator schedule (run scripts/setup-rotator.sh anytime to enable it)."
+        note "Skipping nightly rotator (run scripts/setup-rotator.sh anytime to enable it)"
         WITH_ROTATOR=0
+      else
+        ok "rotator credentials ready (${DOCKER_USERNAME})"
       fi
+    else
+      ok "rotator credentials ready (${DOCKER_USERNAME})"
     fi
   fi
 fi
 
-# --- Execute: all checks and inputs resolved; now provision ---
+# Compute exact step count now that WITH_ROTATOR & WAIT_READY are settled.
+TOTAL=2
+[ "$WAIT_READY" = 1 ]   && TOTAL=$((TOTAL + 2))
+[ "$WITH_ROTATOR" = 1 ] && TOTAL=$((TOTAL + 1))
+CUR=1
+
 KIT_ARGS=()
 [ "$BROWSER"     != "true" ]                && KIT_ARGS+=("hermes-signal.browser=${BROWSER}")
 [ "$SIGNAL_MODE" != "note-to-self" ]        && KIT_ARGS+=("hermes-signal.signalMode=${SIGNAL_MODE}")
@@ -230,19 +246,20 @@ KIT_ARGS=()
 [ "$UPDATE_TIME" != "00:30" ]               && KIT_ARGS+=("hermes-signal.autoUpdateTime=${UPDATE_TIME}")
 [ "$UPDATE_TZ"   != "America/Los_Angeles" ] && KIT_ARGS+=("hermes-signal.autoUpdateTz=${UPDATE_TZ}")
 
-# 1. Create the persistent cloud volume if requested and not already present.
+# --- Step 2: Volume + Sandbox ---
+CUR=$((CUR + 1))
+step "$CUR" "$TOTAL" "Provisioning cloud sandbox '$SANDBOX_NAME' ($SANDBOX_TYPE)"
 if [ -n "$SANDBOX_VOLUME" ] && [ "$SANDBOX_VOLUME" != "none" ]; then
   if [ "$DRY_RUN" = 1 ]; then
-    echo "sbx --cloud volume create $SANDBOX_VOLUME   # (skipped if it already exists)"
+    echo "  sbx --cloud volume create $SANDBOX_VOLUME   # (skipped if it already exists)"
   elif ! sbx --cloud volume inspect "$SANDBOX_VOLUME" >/dev/null 2>&1; then
-    echo "Creating persistent cloud volume '$SANDBOX_VOLUME' ..."
-    sbx --cloud volume create "$SANDBOX_VOLUME"
+    sbx --cloud volume create "$SANDBOX_VOLUME" >/dev/null
+    ok "created persistent cloud volume '$SANDBOX_VOLUME'"
   else
-    echo "Reusing existing cloud volume '$SANDBOX_VOLUME'."
+    ok "reusing existing cloud volume '$SANDBOX_VOLUME'"
   fi
 fi
 
-# 2. Launch the cloud sandbox detached.
 run_args=(--cloud run --detach --type "$SANDBOX_TYPE" --ttl "$SANDBOX_TTL" --name "$SANDBOX_NAME")
 [ -n "$SANDBOX_VOLUME" ] && [ "$SANDBOX_VOLUME" != "none" ] && run_args+=(-v "${SANDBOX_VOLUME}:/var/lib/hermes-signal")
 if [ "${#KIT_ARGS[@]}" -gt 0 ]; then
@@ -253,23 +270,62 @@ fi
 run_args+=("$SANDBOX_KIT")
 
 if [ "$DRY_RUN" = 1 ]; then
-  printf 'sbx'
+  printf '  sbx'
   printf ' %q' "${run_args[@]}"
   echo
-  if [ "$WAIT_READY" = 1 ]; then
-    echo "sbx --cloud exec $SANDBOX_NAME /opt/hermes-signal/bin/hermes-containers ensure"
-  fi
 else
-  echo "Launching cloud sandbox '$SANDBOX_NAME' ..."
-  sbx "${run_args[@]}"
-  if [ "$WAIT_READY" = 1 ]; then
-    echo "Waiting for DHI containers to pull and start (first boot takes ~2-3 min) ..."
-    sbx --cloud exec "$SANDBOX_NAME" /opt/hermes-signal/bin/hermes-containers ensure
+  t0=$SECONDS
+  sbx "${run_args[@]}" >/dev/null
+  ok "sandbox '$SANDBOX_NAME' is up ($((SECONDS - t0))s)"
+  note "In another terminal you can inspect anytime with: sbx --cloud exec -it $SANDBOX_NAME bash"
+fi
+
+# --- Step 3 & 4: Wait for DHI containers + verify doctor ---
+SIGNAL_LINKED=0
+if [ "$WAIT_READY" = 1 ]; then
+  CUR=$((CUR + 1))
+  step "$CUR" "$TOTAL" "Pulling & starting DHI containers (first boot takes ~2-3 min)"
+  if [ "$DRY_RUN" = 1 ]; then
+    echo "  sbx --cloud exec $SANDBOX_NAME /opt/hermes-signal/bin/hermes-containers ensure"
+  else
+    t0=$SECONDS
+    sbx --cloud exec "$SANDBOX_NAME" /opt/hermes-signal/bin/hermes-containers ensure >/dev/null
+    if [ "$BROWSER" = "true" ]; then
+      ok "containers up: hs-hermes, hs-signal, hs-browser ($((SECONDS - t0))s)"
+    else
+      ok "containers up: hs-hermes, hs-signal ($((SECONDS - t0))s)"
+    fi
+  fi
+
+  CUR=$((CUR + 1))
+  step "$CUR" "$TOTAL" "Verifying lockdown & health (hermes-signal doctor)"
+  if [ "$DRY_RUN" = 1 ]; then
+    echo "  sbx --cloud exec $SANDBOX_NAME /opt/hermes-signal/bin/hermes-signal doctor"
+  else
+    doc_out="$(sbx --cloud exec "$SANDBOX_NAME" /opt/hermes-signal/bin/hermes-signal doctor 2>&1 || true)"
+    # Separate expected pre-link Signal items from real failures.
+    real_fails="$(printf '%s\n' "$doc_out" \
+      | grep -E '^[[:space:]]*FAIL[[:space:]]' \
+      | grep -vE 'an account is linked|allowlist configured|signal-cli API answers Hermes' || true)"
+    if printf '%s\n' "$doc_out" | grep -q 'ok[[:space:]]*an account is linked'; then
+      SIGNAL_LINKED=1
+    fi
+    if [ -n "$real_fails" ]; then
+      echo "  ! Some doctor checks failed:" >&2
+      printf '%s\n' "$real_fails" | sed 's/^/    /' >&2
+      note "Run full diagnostics: sbx --cloud exec $SANDBOX_NAME hermes-signal doctor"
+    elif [ "$SIGNAL_LINKED" = 1 ]; then
+      ok "all checks green (containers, lockdown, Hermes, and Signal linked)"
+    else
+      ok "all sandbox, lockdown, and Hermes checks green (Signal not linked yet)"
+    fi
   fi
 fi
 
-# 3. Set up the daily root-VM rotator schedule using the preflight-resolved creds.
+# --- Step 5: Optional nightly root-VM rotator schedule ---
 if [ "$WITH_ROTATOR" = 1 ]; then
+  CUR=$((CUR + 1))
+  step "$CUR" "$TOTAL" "Configuring nightly root-VM rotator (rotate-${SANDBOX_NAME} at ${ROTATE_TIME} ${UPDATE_TZ})"
   rot_args=(
     --name "$SANDBOX_NAME"
     --volume "$SANDBOX_VOLUME"
@@ -288,20 +344,34 @@ if [ "$WITH_ROTATOR" = 1 ]; then
 
   here="$(cd "$(dirname "${BASH_SOURCE[0]:-$0}")" 2>/dev/null && pwd || true)"
   if [ -n "$here" ] && [ -x "$here/setup-rotator.sh" ]; then
-    DOCKER_USERNAME="${DOCKER_USERNAME:-}" DOCKER_PAT="${DOCKER_PAT:-}" "$here/setup-rotator.sh" "${rot_args[@]}"
+    if [ "$DRY_RUN" = 1 ]; then
+      DOCKER_USERNAME="${DOCKER_USERNAME:-}" DOCKER_PAT="${DOCKER_PAT:-}" "$here/setup-rotator.sh" "${rot_args[@]}" | sed 's/^/  /'
+    else
+      DOCKER_USERNAME="${DOCKER_USERNAME:-}" DOCKER_PAT="${DOCKER_PAT:-}" "$here/setup-rotator.sh" "${rot_args[@]}" >/dev/null
+      ok "rotator schedule 'rotate-${SANDBOX_NAME}' ready (${ROTATE_TIME} ${UPDATE_TZ})"
+    fi
   else
-    DOCKER_USERNAME="${DOCKER_USERNAME:-}" DOCKER_PAT="${DOCKER_PAT:-}" \
+    if [ "$DRY_RUN" = 1 ]; then
       curl -fsSL https://raw.githubusercontent.com/mcavage/hermes-signal/main/scripts/setup-rotator.sh \
-      | DOCKER_USERNAME="${DOCKER_USERNAME:-}" DOCKER_PAT="${DOCKER_PAT:-}" bash -s -- "${rot_args[@]}"
+        | DOCKER_USERNAME="${DOCKER_USERNAME:-}" DOCKER_PAT="${DOCKER_PAT:-}" bash -s -- "${rot_args[@]}" | sed 's/^/  /'
+    else
+      curl -fsSL https://raw.githubusercontent.com/mcavage/hermes-signal/main/scripts/setup-rotator.sh \
+        | DOCKER_USERNAME="${DOCKER_USERNAME:-}" DOCKER_PAT="${DOCKER_PAT:-}" bash -s -- "${rot_args[@]}" >/dev/null
+      ok "rotator schedule 'rotate-${SANDBOX_NAME}' ready (${ROTATE_TIME} ${UPDATE_TZ})"
+    fi
   fi
 fi
 
 echo
-echo "Next steps:"
-echo "  1. Link Signal:   sbx --cloud exec -it $SANDBOX_NAME hermes-signal link +15551234567"
-echo "  2. Check health:  sbx --cloud exec $SANDBOX_NAME hermes-signal doctor"
-echo "  3. Chat in TUI:   sbx --cloud attach $SANDBOX_NAME"
+echo "Ready!"
+if [ "$SIGNAL_LINKED" = 1 ]; then
+  echo "  • Open Signal and text Note to Self — Hermes is already linked."
+else
+  echo "  • Link Signal:  sbx --cloud exec -it $SANDBOX_NAME hermes-signal link +15551234567"
+fi
+echo "  • Chat in TUI:  sbx --cloud attach $SANDBOX_NAME"
+echo "  • Full status:  sbx --cloud exec $SANDBOX_NAME hermes-signal doctor"
 if [ "$WITH_ROTATOR" != 1 ]; then
-  echo "  4. (Optional) Unattended root-VM rotation at $ROTATE_TIME $UPDATE_TZ:"
-  echo "     curl -fsSL https://raw.githubusercontent.com/mcavage/hermes-signal/main/scripts/setup-rotator.sh | bash"
+  echo "  • Enable nightly root-VM rotation later:"
+  echo "    curl -fsSL https://raw.githubusercontent.com/mcavage/hermes-signal/main/scripts/setup-rotator.sh | bash"
 fi
