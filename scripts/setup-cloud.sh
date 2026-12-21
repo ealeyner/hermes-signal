@@ -187,8 +187,8 @@ up_m=$((10#${BASH_REMATCH[2]}))
 rot_total=$(( (up_h * 60 + up_m + 30) % 1440 ))
 ROTATE_TIME="$(printf '%02d:%02d' $((rot_total / 60)) $((rot_total % 60)))"
 
-# --- Step 1: Preflight (validate everything BEFORE provisioning) ---
-step 1 "?" "Preflight checks"
+# --- Preflight: validate everything BEFORE provisioning ---
+printf '\n==> Preflight checks\n'
 if [ "$DRY_RUN" != 1 ]; then
   command -v sbx >/dev/null 2>&1 || die "sbx CLI not found (install from https://docs.docker.com/sandboxes-cli/install/)"
   sbx --cloud ls >/dev/null 2>&1 || die "not signed in to Docker Cloud Sandboxes (run: sbx login)"
@@ -233,10 +233,10 @@ if [ "$WITH_ROTATOR" = 1 ]; then
 fi
 
 # Compute exact step count now that WITH_ROTATOR & WAIT_READY are settled.
-TOTAL=2
+TOTAL=1
 [ "$WAIT_READY" = 1 ]   && TOTAL=$((TOTAL + 2))
 [ "$WITH_ROTATOR" = 1 ] && TOTAL=$((TOTAL + 1))
-CUR=1
+CUR=0
 
 KIT_ARGS=()
 [ "$BROWSER"     != "true" ]                && KIT_ARGS+=("hermes-signal.browser=${BROWSER}")
@@ -307,7 +307,7 @@ if [ "$WAIT_READY" = 1 ]; then
     real_fails="$(printf '%s\n' "$doc_out" \
       | grep -E '^[[:space:]]*FAIL[[:space:]]' \
       | grep -vE 'an account is linked|allowlist configured|signal-cli API answers Hermes' || true)"
-    if printf '%s\n' "$doc_out" | grep -q 'ok[[:space:]]*an account is linked'; then
+    if grep -q 'ok[[:space:]]*an account is linked' <<<"$doc_out"; then
       SIGNAL_LINKED=1
     fi
     if [ -n "$real_fails" ]; then
