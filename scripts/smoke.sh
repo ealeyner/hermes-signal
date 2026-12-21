@@ -65,7 +65,7 @@ if [ -n "$expect" ] && ! grep -qF "${expect#v}" <<<"$version"; then
   echo "::warning::latest release is $expect but the packaged Hermes reports: $version"
 fi
 need "hermes-gateway supervised" grep -Eq '^hermes-gateway +(RUNNING|STARTING|EXITED|BACKOFF)' <<<"$status"
-need "telemetry question answered (off)" grep -q '^telemetry:' "$tmp/home/config.yaml"
+need "telemetry question answered (off)" docker exec smoke-hermes grep -q '^telemetry:' /home/agent/.hermes/config.yaml
 need "gateway run --external-supervisor exists" grep -q -- '--external-supervisor' <<<"$(docker exec smoke-hermes hermes gateway run --help 2>&1)"
 need "chat --oneshot exists" grep -q -- '--oneshot' <<<"$(docker exec smoke-hermes hermes chat --help 2>&1)"
 need "acp subcommand exists" docker exec smoke-hermes hermes acp --help >/dev/null 2>&1
