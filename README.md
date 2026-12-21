@@ -20,40 +20,43 @@ Running an always-on agent (Hermes, OpenClaw, whatever) usually means a sleeping
 - **Self-updating against CVEs.** Daily CI rebuilds and smoke-tests amd64 + arm64 on fresh DHI bases. Containers roll nightly at `00:30 PT`; an optional separate `shell` schedule rotates the root VM at `01:00 PT` using a least-privilege `sandbox:use` token that never touches the Hermes sandbox.
 - **Runs on sbx+ Included.** [Docker lists sbx+ at $20/month](https://www.docker.com/pricing/#agents) (limited-time), including an always-on 2 GB cloud sandbox and $30/month in model credits. Idles at ~286 MB RAM with 70% free disk (skip Chromium with `browser=false` to go even leaner).
 
-## Launch in ~2 minutes
+## Get started
 
-Prerequisites: Signal on your phone, the [`sbx` CLI](https://docs.docker.com/sandboxes-cli/install/) (0.45.0+), and an sbx+ account.
+Prerequisites: Signal on your phone, the [`sbx` CLI](https://docs.docker.com/sandboxes-cli/install/) (0.45.0+), and an sbx+ account (`sbx login`). Up and running in ~2 minutes.
 
-**1. Start the cloud sandbox** (creates a persistent 89 MB volume for your Signal link + Hermes memories/skills/cron, then pulls fresh DHI containers on first boot):
+**Option 1: Run the setup script.** It preflights your login, creates the persistent volume, boots `hermes-signal`, waits for fresh DHI containers, runs all 26 `doctor` checks, and offers to configure the nightly root-VM rotator:
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/mcavage/hermes-signal/main/scripts/setup-cloud.sh | bash
+```
+
+**Option 2: Hand it to your agent.** Point Claude Code, Codex, OpenCode, or Hermes at `github.com/mcavage/hermes-signal` ([`skills/hermes-signal/SKILL.md`](skills/hermes-signal/SKILL.md)) and ask it to install and configure `hermes-signal`.
+
+**Link your phone** (scan the terminal QR in **Signal → Settings → Linked devices → Link new device**), then open **Note to Self** and text Hermes:
+
+```bash
+sbx --cloud exec -it hermes-signal hermes-signal link +15551234567
+```
+
+<details>
+<summary>Prefer raw commands, local run, Web Console, or custom flags?</summary>
+
+**Manual cloud commands:**
 
 ```bash
 sbx login
 sbx --cloud volume create hermes-data
 sbx --cloud run --detach --type included --ttl none --name hermes-signal \
   -v hermes-data:/var/lib/hermes-signal mcavage/hermes-signal:latest
-```
-
-**2. Link your phone** (scan the terminal QR in **Signal → Settings → Linked devices → Link new device**):
-
-```bash
 sbx --cloud exec -it hermes-signal hermes-signal link +15551234567
-```
-
-**3. Verify all 26 lockdown checks from inside the containers:**
-
-```bash
 sbx --cloud exec hermes-signal hermes-signal doctor
 ```
 
-Open Signal, message **Note to Self**, and Hermes replies.
-
-## Shortcut scripts & other ways to run
-
-- **Guided one-command setup + nightly root-VM rotator:** [`scripts/setup-cloud.sh`](scripts/setup-cloud.sh) preflights everything, creates the volume + sandbox, waits for containers, verifies `doctor`, and optionally sets up the `01:00 PT` rotator ([`scripts/setup-rotator.sh`](scripts/setup-rotator.sh)). Preview with `./scripts/setup-cloud.sh --dry-run` (pass `--no-rotator` or `--no-browser` as needed).
-- **Let your coding agent deploy it:** ships an [`agentskills.io`](https://agentskills.io) skill at [`skills/hermes-signal/SKILL.md`](skills/hermes-signal/SKILL.md) for Claude Code, Codex, OpenCode, or Hermes.
-- **Run locally:** `sbx run --name hermes-signal mcavage/hermes-signal:latest`
+- **Local sandbox:** `sbx run --name hermes-signal mcavage/hermes-signal:latest`
 - **Web Console:** **New → Add a public kit →** `mcavage/hermes-signal:latest`
-- **Add your skills repo:** `--kit-arg hermes-signal.skillsRepo=https://github.com/<you>/skills`
+- **Preview or customize `setup-cloud.sh`:** pass `--dry-run`, `--no-browser`, `--no-rotator`, `--signal-mode all`, `--update-time 02:00`, `--update-tz America/New_York`, or `--skills-repo https://github.com/<you>/skills` after `bash -s --`.
+
+</details>
 
 ## Honest boundaries
 
