@@ -44,18 +44,17 @@ DRY_RUN=0
 OPTIONAL=0
 KIT_ARGS=()
 DETECTED_USER_SRC=""
-DETECTED_PAT_SRC=""
 
 die() { echo "setup-rotator: $*" >&2; exit 1; }
 
-# Auto-detect Docker username and long-lived PAT (dckr_pat_*) from Docker's
-# credential store (~/.docker/config.json -> credHelpers / credsStore / auths,
-# plus common credential helpers on macOS/Linux). Never auto-uses short-lived
-# OAuth JWTs (eyJ...), which would expire before the nightly schedule runs.
-detect_docker_creds() {
+# Auto-detect the signed-in Docker username from ~/.docker/config.json or
+# Docker's credential helpers. Deliberately does NOT auto-grab a Docker Desktop
+# CLI PAT (those are repo-scoped and lack `sandbox:use`); the rotator should
+# receive a least-privilege PAT with "No repository access" + "Allow Cloud Sandboxes access".
+detect_docker_user() {
   command -v python3 >/dev/null 2>&1 || return 0
   local cfg="${DOCKER_CONFIG:-$HOME/.docker}/config.json"
-  local out u="" s="" src=""
+  local out u="" src=""
   out="$(python3 - "$cfg" <<'PY' 2>/dev/null || true
 import base64, json, os, shutil, subprocess, sys
 
@@ -80,36 +79,18 @@ def find_helper(store):
 
 servers = [
     "https://index.docker.io/v1/",
-    "docker.io",
-    "dhi.io",
     "https://index.docker.io/v1/access-token",
     "https://index.docker.io/v1/refresh-token",
+    "docker.io",
+    "dhi.io",
 ]
 cred_helpers = cfg.get("credHelpers") or {}
 default_store = cfg.get("credsStore") or ""
-
 stores = []
 for st in [default_store, "desktop", "osxkeychain", "secretservice", "pass", "wincred"]:
     if st and st not in stores:
         stores.append(st)
 
-best_user = ""
-best_user_src = ""
-best_pat = ""
-best_pat_src = ""
-
-def consider(u, sec, src):
-    global best_user, best_user_src, best_pat, best_pat_src
-    u = (u or "").strip()
-    sec = (sec or "").strip()
-    if u and not best_user:
-        best_user, best_user_src = u, src
-    if sec.startswith("dckr_pat_") and not best_pat:
-        best_pat, best_pat_src = sec, src
-        if u:
-            best_user, best_user_src = u, src
-
-# 1. Try configured/known credential helpers across standard Docker Hub keys.
 for srv in servers:
     st_list = ([cred_helpers[srv]] if srv in cred_helpers else []) + stores
     for st in st_list:
@@ -119,52 +100,40 @@ for srv in servers:
         p = subprocess.run([helper, "get"], input=srv + "\n", text=True, capture_output=True)
         if p.returncode == 0 and p.stdout.strip():
             try:
-                d = json.loads(p.stdout)
-                consider(d.get("Username"), d.get("Secret"), f"docker-credential-{st}")
+                u = (json.loads(p.stdout).get("Username") or "").strip()
+                if u:
+                    print(u)
+                    print(f"docker-credential-{st}")
+                    raise SystemExit(0)
             except Exception:
                 pass
-        if best_user and best_pat:
-            break
-    if best_user and best_pat:
-        break
 
-# 2. Fallback: plain base64 auths in ~/.docker/config.json.
-if not (best_user and best_pat):
-    auths = cfg.get("auths") or {}
-    for srv in servers + list(auths.keys()):
-        entry = auths.get(srv)
-        if not isinstance(entry, dict):
-            continue
-        auth = entry.get("auth") or ""
-        if auth:
-            try:
-                raw = base64.b64decode(auth).decode("utf-8", errors="ignore")
-                if ":" in raw:
-                    u, sec = raw.split(":", 1)
-                    consider(u, sec, cfg_path)
-            except Exception:
-                pass
-        if best_user and best_pat:
-            break
-
-# Emit 3 lines (never tab-delimited, so empty fields cannot shift in bash read).
-print(best_user)
-print(best_pat)
-print(best_pat_src or best_user_src)
+auths = cfg.get("auths") or {}
+for srv in servers + list(auths.keys()):
+    entry = auths.get(srv)
+    if not isinstance(entry, dict):
+        continue
+    auth = entry.get("auth") or ""
+    if auth:
+        try:
+            raw = base64.b64decode(auth).decode("utf-8", errors="ignore")
+            if ":" in raw:
+                u = raw.split(":", 1)[0].strip()
+                if u:
+                    print(u)
+                    print(cfg_path)
+                    raise SystemExit(0)
+        except Exception:
+            pass
 PY
 )"
   {
     IFS= read -r u || true
-    IFS= read -r s || true
     IFS= read -r src || true
   } <<<"$out"
   if [ -z "${DOCKER_USERNAME:-}" ] && [ -n "$u" ]; then
     DOCKER_USERNAME="$u"
     DETECTED_USER_SRC="$src"
-  fi
-  if [ -z "${DOCKER_PAT:-}" ] && [ -n "$s" ]; then
-    DOCKER_PAT="$s"
-    DETECTED_PAT_SRC="$src"
   fi
 }
 
@@ -199,32 +168,31 @@ if [ -z "$CRON_EXPR" ]; then
   CRON_EXPR="$((10#${BASH_REMATCH[2]})) $((10#${BASH_REMATCH[1]})) * * *"
 fi
 
-detect_docker_creds
+detect_docker_user
 
 if [ "$DRY_RUN" != 1 ]; then
   command -v sbx >/dev/null 2>&1 || die "sbx CLI not found (install from https://docs.docker.com/sandboxes-cli/install/)"
-  if [ -n "${DOCKER_USERNAME:-}" ] && [ -n "${DOCKER_PAT:-}" ] && [ -n "$DETECTED_PAT_SRC" ]; then
-    echo "Using Docker credentials for ${DOCKER_USERNAME} from ${DETECTED_PAT_SRC}."
-  fi
   if [ -z "${DOCKER_USERNAME:-}" ] || [ -z "${DOCKER_PAT:-}" ]; then
     if [ -r /dev/tty ] && [ -w /dev/tty ]; then
       echo
       echo "Setting up nightly root-VM rotation schedule ('$SCHEDULE_NAME' at $ROTATE_TIME $TIMEZONE)."
-      [ -n "$DETECTED_USER_SRC" ] && echo "Detected Docker username '${DOCKER_USERNAME}' (no long-lived PAT found in ${DETECTED_USER_SRC}; create one at https://app.docker.com/settings/personal-access-tokens)."
-      [ "$OPTIONAL" = 1 ] && echo "Press Enter with an empty token to skip for now."
+      echo "  Create a least-privilege PAT at: https://app.docker.com/settings/personal-access-tokens"
+      echo "  Scope: \"No repository access\" + \"Allow Cloud Sandboxes access\" (sandbox:use)"
+      [ -n "${DOCKER_USERNAME:-}" ] && echo "  Docker username: ${DOCKER_USERNAME} (detected from ${DETECTED_USER_SRC:-env})"
+      [ "$OPTIONAL" = 1 ] && echo "  Press Enter with an empty token to skip for now."
       if [ -z "${DOCKER_USERNAME:-}" ]; then
-        read -r -p "Docker username: " DOCKER_USERNAME </dev/tty
+        read -r -p "  Docker username: " DOCKER_USERNAME </dev/tty
       fi
       if [ -n "${DOCKER_USERNAME:-}" ] && [ -z "${DOCKER_PAT:-}" ]; then
-        read -r -s -p "Docker Personal Access Token (dckr_pat_...): " DOCKER_PAT </dev/tty
+        read -r -s -p "  Docker PAT (dckr_pat_...): " DOCKER_PAT </dev/tty
         echo >/dev/tty
       fi
     elif [ "$OPTIONAL" = 1 ]; then
-      echo "Skipping rotator schedule (no TTY and no long-lived PAT found in Docker credential store)."
+      echo "Skipping rotator schedule (no TTY and DOCKER_PAT not set)."
       echo "Set it up anytime with: curl -fsSL https://raw.githubusercontent.com/mcavage/hermes-signal/main/scripts/setup-rotator.sh | bash"
       exit 0
     else
-      die "set DOCKER_USERNAME and DOCKER_PAT in the environment for non-interactive setup"
+      die "set DOCKER_USERNAME and DOCKER_PAT (with sandbox:use scope) in the environment for non-interactive setup"
     fi
   fi
   if [ -z "${DOCKER_USERNAME:-}" ] || [ -z "${DOCKER_PAT:-}" ]; then
@@ -244,9 +212,9 @@ trap 'rm -f "$envfile"' EXIT
   printf 'DOCKER_USERNAME=%s\n' "${DOCKER_USERNAME:-<your-docker-username>}"
   if [ "$DRY_RUN" = 1 ]; then
     if [ -n "${DOCKER_PAT:-}" ]; then
-      printf 'DOCKER_PAT=<redacted; detected from %s>\n' "${DETECTED_PAT_SRC:-env}"
+      printf 'DOCKER_PAT=<redacted; from env>\n'
     else
-      printf 'DOCKER_PAT=<your-docker-pat>\n'
+      printf 'DOCKER_PAT=<sandbox:use PAT>\n'
     fi
   else
     printf 'DOCKER_PAT=%s\n' "${DOCKER_PAT}"
