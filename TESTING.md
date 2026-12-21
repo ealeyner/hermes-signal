@@ -1,119 +1,64 @@
-# Finishing and testing hermes-signal (handoff)
+# Verification & Testing (v3.0.0)
 
-Status when this left the original amd64 cloud sandbox:
-- base and kit build on amd64, and the kit validates with `docker/sandbox-kit:3`;
-- simulated-sandbox integration tests pass (see README → Verified).
+## Automated CI verification
 
-Since then: the arm64 base builds and passes `scripts/smoke.sh` on an Apple Silicon Mac (see AUDIT.md). Publishing is automated by `.github/workflows/publish.yml`, which runs the same smoke test on amd64 and arm64 before pushing.
+Every push and daily scheduled build in [`.github/workflows/publish.yml`](.github/workflows/publish.yml) runs on both `linux/amd64` (`ubuntu-24.04`) and `linux/arm64` (`ubuntu-24.04-arm`):
 
-**Not yet done:**
-1. ~~Building and running on arm64~~ (done locally; CI repeats it).
-2. Setting up the Docker Hub secrets so the workflow publishes (README → Automatic updates).
-3. A real sandbox on the published *seeded* image, and `sbx --cloud run`. (A local `sbx create` on an unseeded build passed; see AUDIT.md.)
-4. Linking a real phone.
-5. A real `hermes update` across versions.
+1. Builds all four images from digest-pinned bases (`sbx/shell`, `dhi.io/python:3.14-debian13-dev`, `dhi.io/eclipse-temurin:25-jdk-dev`, `dhi.io/debian-base:trixie-dev`).
+2. Runs [`scripts/smoke.sh`](scripts/smoke.sh) against all four images before pushing:
+   - **signal:** Java 25, `libsignal` native library loads on both architectures, `signal-cli link` connects to Signal and emits a `sgnl://linkdevice` URI, entrypoint parks when unlinked, `signal-proxy` Python syntax valid.
+   - **workload:** thin admin plane (~1.2 MB over `sbx/shell`, no `/opt/hermes-seed`), `hermes-bootstrap` prepares `~/.hermes` sub-second, `/opt/hermes-agent/app/.venv/bin/python` imports `yaml` for `docker/inference`, all admin scripts pass `bash -n`, `hermes-autoupdate --next` computes the `00:30 PT` window.
+   - **hermes:** DHI Python 3.14, `hermes-gateway` supervised under `supervisord`, telemetry answered off, `--external-supervisor` / `--oneshot` / `acp` flags present, uid `1000` with no root/`sudo`/`docker`.
+   - **browser:** native Debian 13 `/usr/bin/chromium`, `cdp-forward` valid Python, headless launch with Chromium's own sandbox under `base/etc/seccomp-chromium.json`.
+3. Publishes multi-arch manifests, builds `hermes-signal-workload` and `hermes-signal`, and validates both with `kit-tck validate`.
 
-## 0. Get the files onto the Mac
+## Live cloud verification (2026-12-21, v3.0.0)
+
+Verified end-to-end on Docker Cloud Sandboxes (`--type micro`, 1 vCPU / 2 GiB — same dimensions as the sbx+ `included` shape) from published `mcavage/hermes-signal:latest` with zero extra flags:
+
+- **Create time:** 11–12s (`sbx --cloud run --detach --type micro mcavage/hermes-signal:latest`).
+- **Disk usage (all 3 containers pulled & running):** 2.9 GB / 9.9 GB (30% used, 7.0 GB free).
+- **Memory usage (all 3 containers idle):** 286 MB / 1,994 MB (1,708 MB available).
+- **Lockdown & health (`hermes-signal doctor`):** 26/26 container lockdown checks passed (read-only rootfs, `cap_drop ALL`, non-root, no Docker socket, direct internet dropped for `hs-hermes` and `hs-signal`, proxy egress working, `hs-browser` Chromium renderer seccomp sandbox active over DevTools, `hs-hermes` running `Hermes Agent v1.0.8` on DHI Python 3.14, `gateway RUNNING` with `HTTPS_PROXY`, `auto-update` scheduled for `00:30 America/Los_Angeles`).
+- **Live inference (`hermes chat --oneshot`):** completed via Docker AI Models (`docker/inference` host proxy, zero API keys in sandbox).
+- **Auto-updater (`hermes-autoupdate --now`):** queried Docker Hub Registry v2 manifest digests through the sandbox proxy for all runtime containers and the root `WORKLOAD_IMAGE`.
+
+## Running tests locally
+
+### Smoke-test a local build (amd64 or arm64)
+
+Requires `docker login dhi.io` (free Docker account) to pull `dhi.io/*` bases:
+
 ```bash
-# from the Mac, out of the cloud sandbox (cp drops +x bits; the Dockerfile's COPY --chmod fixes that)
-sbx --cloud cp <sandbox-name>:/home/agent/workspace/hermes-signal ./hermes-signal
-# or push to a git repo from the sandbox and clone it
+docker buildx build base/ --load -t workload-test
+docker buildx build base/ -f base/Dockerfile.hermes --build-arg HERMES_RELEASE=v1.0.8 --load -t hermes-test
+docker buildx build base/ -f base/Dockerfile.signal --load -t signal-test
+docker buildx build base/ -f base/Dockerfile.browser --load -t browser-test
+scripts/smoke.sh workload-test hermes-test signal-test browser-test v1.0.8
 ```
 
-## 1. Build and push (Mac, Docker Desktop)
+### Validate kit descriptors
+
 ```bash
-docker login                      # Docker Hub; add `docker login dhi.io` only if switching BASE_IMAGE
-NS=<your-dockerhub-namespace>
-
-# Pin the base you're testing against
-docker buildx imagetools inspect docker.io/sbx/shell:latest   # note the index digest
-
-docker buildx build base/ --platform linux/amd64,linux/arm64 \
-  --build-arg BASE_IMAGE=docker.io/sbx/shell@sha256:<digest> \
-  -t docker.io/$NS/hermes-signal-base:1.0.0 --push
+sbx kit validate ./kit
+sbx kit validate ./kit-set
+sbx kit inspect ./kit-set
 ```
-- **Expect arm64 to build natively and fast.** amd64 runs under QEMU and is slower: the `signal-cli --version` step starts a JVM.
-- **If the arm64 build fails at `sha256sum -c` or "libsignal version mismatch":** the exquo artifact or the pinned versions changed. Recheck `LIBSIGNAL_*`.
 
-Then set `args.base.default` in `kit/hermes-signal.yaml` to `docker.io/$NS/hermes-signal-base:1.0.0` and build the kit:
+### Dry-run cloud setup and rotator scripts
+
 ```bash
-docker buildx build kit/ -f kit/hermes-signal.yaml \
-  --platform linux/amd64,linux/arm64 -t docker.io/$NS/hermes-signal:1.0.0 --push
+shellcheck -x scripts/setup-cloud.sh scripts/setup-rotator.sh scripts/rotate-cloud-sandbox.sh
+scripts/setup-cloud.sh --dry-run
+scripts/setup-cloud.sh --dry-run --no-rotator
 ```
-Both repos must be **public** for the web console. Make them public on Hub after the first push.
 
-## 2. arm64 smoke test without sbx (fast; isolates the native library)
+### Live cloud smoke test (`--type micro`, 1 vCPU / 2 GiB)
+
 ```bash
-docker run --rm -it --platform linux/arm64 --entrypoint bash docker.io/$NS/hermes-signal-base:1.0.0 -c \
-  'uname -m; java -version 2>&1 | head -1; ls -ld /tmp; timeout 40 signal-cli-run link -n arm-test'
+sbx --cloud run --detach --type micro --name hermes-smoke mcavage/hermes-signal:latest
+sbx --cloud exec hermes-smoke hermes-containers ensure
+sbx --cloud exec hermes-smoke hermes-signal doctor
+sbx --cloud exec hermes-smoke hermes chat --oneshot --query "Reply with just PONG"
+sbx --cloud rm --force hermes-smoke
 ```
-**Pass:**
-- `aarch64` and Java 25;
-- `/tmp` is `drwxrwxrwt`;
-- it prints a `sgnl://linkdevice?...` line. That proves the aarch64 `libsignal_jni` loads and Signal is reachable.
-
-Ctrl-C after the URI; you don't need to scan it.
-
-**Fail:** `UnsatisfiedLinkError` or `no signal_jni` means the JNI library wasn't picked up. Check `unzip -l /opt/signal-cli/lib/libsignal-client-*.jar | grep aarch64`.
-
-## 3. Local sandbox on the Mac (arm64, real sbx)
-```bash
-sbx secret set anthropic            # or openai; openrouter as a custom secret
-sbx run --name hs-local docker.io/$NS/hermes-signal:1.0.0 \
-  --kit-arg hermes-signal.skillsRepo=https://github.com/mcavage/skills
-#   or from source: sbx run --name hs-local ./kit
-```
-Watch the create output:
-- **Install rows:** "Make the ~/.hermes volume agent-owned", "Install Hermes into ~/.hermes" (several minutes) and "Clone skillsRepo" should all show ✓.
-- **If one shows ✗:** use `sbx exec hs-local cat /var/log/sbx-kits/hermes-signal/install-<n>.log`.
-
-Then inside the sandbox (or `sbx exec -it hs-local bash`):
-```bash
-hermes-signal doctor        # all ok except the Signal rows before linking
-hermes --version
-hermes skills list | grep -c external      # 27
-cat /var/log/sbx-kit-startup.log           # both startup hooks "ok"
-```
-**Key checks only a real sandbox can answer:**
-- **The gateway has proxy env:** the `doctor` row "gateway process has HTTPS_PROXY" must be **ok**. If it fails, the startup hook doesn't get proxy vars, and model calls from the gateway will 401.
-- **Credentials:** `cat ~/.hermes/credential-auth.env` should unset only the providers you *didn't* bind.
-- **A model call works:** run `hermes chat --oneshot --query "say hi"`.
-
-## 4. Link Signal (either sandbox)
-```bash
-hermes-signal link +1<your-number>     # phone: Settings → Linked devices → scan
-hermes-signal allow +1<you>[,+1<others>]
-hermes-signal doctor                   # everything ok
-```
-Send the bot a message: use *Note to Self* if you linked your own account. You should get a reply. If not, check `hermes-signal logs gateway` and `hermes-signal logs signal`.
-
-## 5. Survivability tests
-| Test | How | Expect |
-|---|---|---|
-| Gateway self-restart | `hermes gateway restart` | new PID in `hermes-signal status`; Signal still answers |
-| Containers (always on) | create from the published kit; first `hermes` waits for the image pull; then `hermes-signal doctor` | every line of the "Containers" block `ok`; `hermes-containers check` exits 0 |
-| Daily auto-update | `hermes-signal doctor` shows "auto-update (01:00 PT): on, next attempt …"; to run it on demand, `hermes-signal update`, then `hermes-signal logs autoupdate` | checks for a release; if one is available, suspends browser/signal/gateway, runs `hermes update --yes`, and resumes them |
-| Update path | `hermes update` (or `hermes update --set-channel main` to force a change) | gateway log shows exit 75 → respawn on new version; `hermes --version` changed |
-| Container restart | `sbx stop hs-local && sbx run hs-local` | supervisord back, signal-cli RUNNING, still linked |
-| Re-create keeps state (local) | `sbx rm hs-local`, re-run with the **same `--name`** | volume reattached: bootstrap says "already installed", still linked |
-| Detach (local) | close the terminal | sandbox keeps running (long-running@1); bot still answers |
-| Crash recovery | `pkill -f 'signal-cli.*daemon'` | supervisord restarts it within seconds |
-
-## 6. Cloud (amd64, real)
-```bash
-sbx --cloud secret set anthropic
-sbx --cloud run --name hs-cloud docker.io/$NS/hermes-signal:1.0.0 \
-  --kit-arg hermes-signal.skillsRepo=https://github.com/mcavage/skills
-```
-Repeat sections 3–5 (skip the "Detach" test; cloud keeps running anyway). **Pick Small or larger.** The cloud network policy is enforced, so `doctor`'s "reach chat.signal.org" and TLS-to-GitHub rows are the real test of the allowlist.
-
-The web console works too: New → add a public kit → `$NS/hermes-signal:1.0.0`.
-
-## If something fails
-- Find the step in `README.md` → "Why it's built this way". Each mechanism is explained there along with the reason for it.
-- Logs:
-  - `~/.hermes/logs/kit-bootstrap.log`
-  - `~/.hermes/logs/supervisor/{supervisord,gateway,signal-cli}.log`
-  - `/var/log/sbx-kit-startup.log`
-  - `/var/log/sbx-kits/hermes-signal/install-*.log`
-- After editing the descriptor, rebuild the kit and create a **new** sandbox. Restarting doesn't re-read the kit.

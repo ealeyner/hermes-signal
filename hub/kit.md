@@ -32,24 +32,22 @@ sbx --cloud run --type included --ttl none --name hermes-signal \
   mcavage/hermes-signal:latest
 ```
 
-`--type included` uses the 2 GB cloud sandbox included with your sbx+ plan and `--ttl none` removes the deadline (your account has to allow that). Mounting one cloud volume at `/var/lib/hermes-signal` persists your Signal keys directly and auto-saves/restores Hermes's compact user state (~3.5 MB, keeping the 3.6+ GB runtime on the sandbox disk) while keeping Signal keys isolated from `hs-hermes` (always `sbx --cloud stop` before deleting so the volume snapshots cleanly; `hermes-signal backup` / `restore` also creates a portable archive). `sbx` warns about kit storage; that's expected.
+`--type included` uses the 2 GB cloud sandbox included with your sbx+ plan and `--ttl none` removes the deadline (your account has to allow that). Mounting one cloud volume at `/var/lib/hermes-signal` persists your Signal keys directly and auto-saves/restores Hermes's compact user state (~3.5 MB) while keeping Signal keys isolated from `hs-hermes` (always `sbx --cloud stop` before deleting so the volume snapshots cleanly; `hermes-signal backup` / `restore` also creates a portable archive).
 
 ### Link Signal (once, inside the sandbox)
 
 ```bash
-sbx exec -it hermes bash
-hermes-signal link +15551234567                 # scan the QR: Signal → Settings → Linked devices
-hermes-signal allow +15551234567,+15557654321   # who may talk to the bot
-hermes-signal doctor                            # end-to-end health check
+sbx --cloud exec -it hermes-signal hermes-signal link +15551234567   # scan QR: Signal → Settings → Linked devices
+sbx --cloud exec hermes-signal hermes-signal doctor                   # 26 live lockdown + health checks
 ```
 
-Use a **dedicated number** if you can. Linking your own account (and talking to the bot through *Note to Self*) works, but then the sandbox is a full second device on your account: it receives your messages from every conversation and can send as you. Without an allowlist, unknown senders get a pairing code.
+By default (`signalMode=note-to-self`), a filtering proxy inside `hs-signal` drops every DM, group, contact, and sync event outside your own **Note to Self** thread in memory before Hermes ever sees it, and restricts outbound sends to yourself. For a dedicated bot number, pass `--kit-arg hermes-signal.signalMode=all` and configure `hermes-signal allow +1...,+1...`.
 
 ## What you get
 
 | | |
 |---|---|
-| **Lean & self-updating** | Thin workload image (<5 MB on top of `sbx/shell`) for fast boots. Hermes is packaged read-only on DHI Python 3.14; every day at 01:00 PT the sandbox checks for newer DHI container images, upgrades them automatically, and messages you on Signal if the root `sbx/shell` image moved forward. |
+| **Lean & self-updating** | Thin workload image (~1.2 MB on top of `sbx/shell`) for ~12s cloud creates. Hermes is packaged read-only on DHI Python 3.14; every day at `00:30 PT` (configurable via `autoUpdateTime` / `autoUpdateTz`) the sandbox checks for newer DHI container images, upgrades them automatically, and messages you on Signal if the root `sbx/shell` image moved forward. |
 | **Isolated by default** | Up to three containers (hermes, signal-cli, optional Chromium): read-only root filesystem, no capabilities, non-root, no Docker socket, egress only through the sandbox proxy. Signal keys and Chromium never share a filesystem with the agent. `hermes-signal doctor` proves it from the inside. |
 | **No personal keys** | Models come from Docker AI Models via `docker/inference`. Telemetry is answered **off**. |
 | **Signal that works** | signal-cli 0.14 on DHI Java 25 (with the arm64 libsignal build), allowed through the network policy. |
