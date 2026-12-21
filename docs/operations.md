@@ -49,7 +49,7 @@ Pass with `--kit-arg hermes-signal.<name>=<value>` (or via `scripts/setup-cloud.
 curl -fsSL https://raw.githubusercontent.com/mcavage/hermes-signal/main/scripts/setup-rotator.sh | bash
 ```
 
-Options for `setup-rotator.sh`: `--name`, `--volume`, `--type`, `--ttl`, `--kit`, `--time HH:MM`, `--timezone TZ`, `--kit-arg KEY=VAL`, `--script-ref <sha>`, `--dry-run`.
+Options for `setup-rotator.sh`: `--name`, `--volume`, `--type`, `--ttl`, `--kit`, `--time HH:MM`, `--timezone TZ`, `--kit-arg KEY=VAL`, `--allow-network HOST`, `--script-ref <sha>`, `--dry-run`.
 
 ## Day-2 commands
 

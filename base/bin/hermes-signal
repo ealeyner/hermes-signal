@@ -37,7 +37,7 @@ API=http://signal:8080
 api_check() { docker exec "$HS_HERMES_CTR" curl -fsS --noproxy '*' --max-time 3 "$API/api/v1/check" >/dev/null 2>&1; }
 
 cmd_link() {
-  local acct="${1:-}" name="${2:-hermes-sandbox}" uri="" line linked
+  local acct="${1:-}" name="${2:-hermes-sandbox}" uri="" line linked up=0
   [ -n "$acct" ] || die "usage: hermes-signal link +15551234567 [device-name]"
   need_e164 "$acct"
   ensure_services
@@ -78,9 +78,14 @@ cmd_link() {
     echo "SIGNAL_ALLOWED_USERS defaulted to $linked (yourself). Add others with: hermes-signal allow +1...,+1..."
   fi
   echo "Waiting for the signal-cli daemon to pick up the account..."
-  for _ in $(seq 1 30); do api_check && break; sleep 2; done
+  for _ in $(seq 1 30); do api_check && { up=1; break; }; sleep 2; done
   gwctl restart hermes-gateway >/dev/null 2>&1 || gwctl start hermes-gateway >/dev/null 2>&1 || true
   echo
+  if [ "$up" != 1 ]; then
+    echo "$linked is linked, but the signal-cli daemon isn't answering yet, so messages won't work." >&2
+    echo "Check: hermes-signal doctor   and: hermes-signal logs signal" >&2
+    return 1
+  fi
   echo "Linked. Message the bot from an allowed number (or 'Note to Self' if you linked your own"
   echo "account). Check health with: hermes-signal doctor"
 }
@@ -155,6 +160,7 @@ cmd_doctor() {
   check "signal container runs Java 25+" "$S java -version 2>&1 | grep -E 'version \"(2[5-9]|[3-9][0-9])'" "image problem; hermes-signal upgrade"
   echo "        $($S /opt/hermes-signal/bin/signal-cli-run --version 2>/dev/null | grep -v JAVA_TOOL)"
   check "reach chat.signal.org:443 through the egress proxy" "$S curl -ksS -o /dev/null --max-time 10 https://chat.signal.org/" "add *.signal.org:443 to the network policy"
+  check "reach grpc.chat.signal.org:443 through the egress proxy" "$S curl -ksS -o /dev/null --max-time 10 https://grpc.chat.signal.org/" "add grpc.chat.signal.org:443 to the network policy (*.signal.org doesn't cover it)"
   check "an account is linked (in the signal container)" "[ -n '$acct' ]" "run: hermes-signal link +1..."
   check "allowlist configured" "[ -n \"\$(env_get SIGNAL_ALLOWED_USERS)\" ] || [ \"\$(env_get SIGNAL_ALLOW_ALL_USERS)\" = true ]" "run: hermes-signal allow +1... (otherwise strangers get pairing codes)"
   check "signal-cli API answers Hermes at $API" "api_check" "hermes-signal logs signal"

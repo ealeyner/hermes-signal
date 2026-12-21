@@ -128,6 +128,8 @@ capabilities:
           # storage, cdn/cdn2/cdn3, cdsi, svr2, svrb, bts. Signal pins its own
           # CA; the sandbox proxy tunnels these without interception.
           - "*.signal.org:443"
+          # "*" matches one label only, so the two-level gRPC host needs its own entry.
+          - grpc.chat.signal.org:443
           # skills hub (hermes skills browse/install)
           - skills.sh:443
           # the sandbox's Docker engine + auto-updater pulls/checks container images

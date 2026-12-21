@@ -19,6 +19,8 @@
 #   --type SHAPE          Cloud shape (default: included; or micro/small/medium/large/xl)
 #   --ttl TTL             Sandbox TTL (default: none)
 #   --kit REF             Kit reference (default: mcavage/hermes-signal:latest)
+#   --allow-network HOST  Extra host[:port] the sandbox may reach (repeatable). Some
+#                         organizations only accept a sandbox's own rules at create
 #   --no-browser          Disable the Chromium container for leaner pulls/RAM
 #   --signal-mode MODE    note-to-self (default) | all
 #   --skills-repo URL     Optional agentskills.io Git repo URL
@@ -42,6 +44,7 @@ SKILLS_REPO=""
 SKILLS_REF=""
 UPDATE_TIME="00:30"
 UPDATE_TZ="America/Los_Angeles"
+ALLOW_NETWORK=()
 WITH_ROTATOR=1
 ROTATOR_EXPLICIT=0
 WAIT_READY=1
@@ -158,6 +161,7 @@ while [ "$#" -gt 0 ]; do
     --type)           SANDBOX_TYPE="${2:?--type requires a value}"; shift 2 ;;
     --ttl)            SANDBOX_TTL="${2:?--ttl requires a value}"; shift 2 ;;
     --kit)            SANDBOX_KIT="${2:?--kit requires a value}"; shift 2 ;;
+    --allow-network)  ALLOW_NETWORK+=("${2:?--allow-network requires a host}"); shift 2 ;;
     --no-browser)     BROWSER="false"; shift ;;
     --signal-mode)    SIGNAL_MODE="${2:?--signal-mode requires note-to-self|all}"; shift 2 ;;
     --skills-repo)    SKILLS_REPO="${2:?--skills-repo requires a URL}"; shift 2 ;;
@@ -169,7 +173,7 @@ while [ "$#" -gt 0 ]; do
     --no-wait)        WAIT_READY=0; shift ;;
     --dry-run)        DRY_RUN=1; shift ;;
     -h|--help)
-      sed -n '2,32p' "$0" | sed 's/^# \{0,1\}//'
+      sed -n '2,33p' "$0" | sed 's/^# \{0,1\}//'
       exit 0 ;;
     *) die "unknown option: $1 (see --help)" ;;
   esac
@@ -280,6 +284,11 @@ if [ "${#KIT_ARGS[@]}" -gt 0 ]; then
     run_args+=(--kit-arg "$kv")
   done
 fi
+if [ "${#ALLOW_NETWORK[@]}" -gt 0 ]; then
+  for host in "${ALLOW_NETWORK[@]}"; do
+    run_args+=(--allow-network "$host")
+  done
+fi
 run_args+=("$SANDBOX_KIT")
 
 if [ "$DRY_RUN" = 1 ]; then
@@ -288,7 +297,18 @@ if [ "$DRY_RUN" = 1 ]; then
   echo
 else
   t0=$SECONDS
-  sbx "${run_args[@]}" >/dev/null
+  if ! sbx "${run_args[@]}" >/dev/null; then
+    {
+      echo
+      echo "  Sandbox create failed. If the error above mentions:"
+      if [ "$SANDBOX_TYPE" = included ]; then
+        echo "    • included_grant_unavailable: this account (or your organization, if sbx uses one)"
+        echo "      has no included sandbox. Re-run with --type micro (same size, but billed)."
+      fi
+      echo "    • sbx-login requires your Docker credential: run 'sbx login' again, then re-run this script."
+    } >&2
+    exit 1
+  fi
   ok "sandbox '$SANDBOX_NAME' is up ($((SECONDS - t0))s)"
   note "In another terminal you can inspect anytime with: sbx --cloud exec -it $SANDBOX_NAME bash"
 fi
@@ -351,6 +371,11 @@ if [ "$WITH_ROTATOR" = 1 ]; then
   if [ "${#KIT_ARGS[@]}" -gt 0 ]; then
     for kv in "${KIT_ARGS[@]}"; do
       rot_args+=(--kit-arg "$kv")
+    done
+  fi
+  if [ "${#ALLOW_NETWORK[@]}" -gt 0 ]; then
+    for host in "${ALLOW_NETWORK[@]}"; do
+      rot_args+=(--allow-network "$host")
     done
   fi
   [ "$DRY_RUN" = 1 ] && rot_args+=(--dry-run)
