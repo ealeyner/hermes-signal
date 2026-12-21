@@ -18,8 +18,8 @@
 #   --skills-ref REF      Optional branch/tag for --skills-repo
 #   --update-time HH:MM   Daily container auto-update time, 24h (default: 00:30)
 #   --update-tz TZ        IANA timezone for updates (default: America/Los_Angeles)
-#   --with-rotator        Also configure the daily root-VM rotator schedule
-#                         (runs 30 min after --update-time; uses DOCKER_USERNAME/DOCKER_PAT)
+#   --no-rotator          Skip setting up the nightly root-VM rotator schedule
+#                         (enabled by default, 30 min after --update-time)
 #   --dry-run             Print commands without executing
 set -euo pipefail
 
@@ -34,7 +34,8 @@ SKILLS_REPO=""
 SKILLS_REF=""
 UPDATE_TIME="00:30"
 UPDATE_TZ="America/Los_Angeles"
-WITH_ROTATOR=0
+WITH_ROTATOR=1
+ROTATOR_EXPLICIT=0
 DRY_RUN=0
 
 die() { echo "setup-cloud: $*" >&2; exit 1; }
@@ -53,7 +54,8 @@ while [ "$#" -gt 0 ]; do
     --skills-ref)  SKILLS_REF="${2:?--skills-ref requires a ref}"; shift 2 ;;
     --update-time) UPDATE_TIME="${2:?--update-time requires HH:MM}"; shift 2 ;;
     --update-tz|--tz) UPDATE_TZ="${2:?--update-tz requires an IANA timezone}"; shift 2 ;;
-    --with-rotator) WITH_ROTATOR=1; shift ;;
+    --with-rotator) WITH_ROTATOR=1; ROTATOR_EXPLICIT=1; shift ;;
+    --no-rotator)   WITH_ROTATOR=0; shift ;;
     --dry-run)     DRY_RUN=1; shift ;;
     -h|--help)
       sed -n '2,24p' "$0" | sed 's/^# \{0,1\}//'
@@ -96,9 +98,11 @@ fi
 # 2. Launch the cloud sandbox detached.
 run_args=(--cloud run --detach --type "$SANDBOX_TYPE" --ttl "$SANDBOX_TTL" --name "$SANDBOX_NAME")
 [ -n "$SANDBOX_VOLUME" ] && [ "$SANDBOX_VOLUME" != "none" ] && run_args+=(-v "${SANDBOX_VOLUME}:/var/lib/hermes-signal")
-for kv in "${KIT_ARGS[@]}"; do
-  run_args+=(--kit-arg "$kv")
-done
+if [ "${#KIT_ARGS[@]}" -gt 0 ]; then
+  for kv in "${KIT_ARGS[@]}"; do
+    run_args+=(--kit-arg "$kv")
+  done
+fi
 run_args+=("$SANDBOX_KIT")
 
 if [ "$DRY_RUN" = 1 ]; then
@@ -110,7 +114,7 @@ else
   sbx "${run_args[@]}"
 fi
 
-# 3. Optionally set up the daily root-VM rotator schedule.
+# 3. Set up the daily root-VM rotator schedule (on by default; --no-rotator skips).
 if [ "$WITH_ROTATOR" = 1 ]; then
   rot_args=(
     --name "$SANDBOX_NAME"
@@ -121,9 +125,12 @@ if [ "$WITH_ROTATOR" = 1 ]; then
     --time "$ROTATE_TIME"
     --timezone "$UPDATE_TZ"
   )
-  for kv in "${KIT_ARGS[@]}"; do
-    rot_args+=(--kit-arg "$kv")
-  done
+  if [ "${#KIT_ARGS[@]}" -gt 0 ]; then
+    for kv in "${KIT_ARGS[@]}"; do
+      rot_args+=(--kit-arg "$kv")
+    done
+  fi
+  [ "$ROTATOR_EXPLICIT" = 0 ] && rot_args+=(--optional)
   [ "$DRY_RUN" = 1 ] && rot_args+=(--dry-run)
 
   here="$(cd "$(dirname "${BASH_SOURCE[0]:-$0}")" 2>/dev/null && pwd || true)"

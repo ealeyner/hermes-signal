@@ -24,7 +24,7 @@ Built on [Docker Sandboxes](https://docs.docker.com/ai/sandboxes/) and [Docker H
 
 ### 24/7 on Docker Cloud Sandboxes (recommended)
 
-Creates a persistent cloud volume (`hermes-data`) for your Signal link + Hermes memories/skills/cron and launches `hermes-24x7` on the 2 GB Included shape:
+Creates a persistent cloud volume (`hermes-data`) for your Signal link + Hermes memories/skills/cron, launches `hermes-24x7` on the 2 GB Included shape, and sets up the locked-down nightly root-VM rotator schedule at `01:00 PT` (30 min after container updates; pass `--no-rotator` to skip, or hit Enter at the PAT prompt):
 
 ```bash
 sbx login
@@ -38,11 +38,7 @@ sbx --cloud exec -it hermes-24x7 hermes-signal link +15551234567
 sbx --cloud exec hermes-24x7 hermes-signal doctor
 ```
 
-Want unattended nightly root-VM rotation too? Pass `--with-rotator` (or run [`scripts/setup-rotator.sh`](scripts/setup-rotator.sh) anytime) to create a separate locked-down `shell` schedule in your Docker Sandboxes account at `01:00 PT` — keeping Docker Cloud credentials completely out of your Hermes sandbox:
-
-```bash
-curl -fsSL https://raw.githubusercontent.com/mcavage/hermes-signal/main/scripts/setup-rotator.sh | bash
-```
+Because the rotator runs in a separate ephemeral `shell` sandbox with no LLM and no Signal access, Docker Cloud credentials never enter your Hermes sandbox. To add or update just the rotator later, run [`scripts/setup-rotator.sh`](scripts/setup-rotator.sh).
 
 ### Run locally or in the Web Console
 

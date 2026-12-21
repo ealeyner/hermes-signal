@@ -14,10 +14,10 @@ Deploy and operate [`mcavage/hermes-signal`](https://github.com/mcavage/hermes-s
 
 ## 1. Install / Deploy a 24/7 Cloud Sandbox
 
-Use `scripts/setup-cloud.sh` (from a local checkout or via `curl` from `mcavage/hermes-signal`). All parameters default to sensible values (`name=hermes-24x7`, `volume=hermes-data`, `type=included`, `ttl=none`, `kit=mcavage/hermes-signal:latest`, `browser=true`, `signalMode=note-to-self`, `autoUpdateTime=00:30`, `autoUpdateTz=America/Los_Angeles`).
+Use `scripts/setup-cloud.sh` (from a local checkout or via `curl` from `mcavage/hermes-signal`). By default it creates the `hermes-data` persistent cloud volume, launches `hermes-24x7` (`type=included`, `ttl=none`, `browser=true`, `signalMode=note-to-self`, `autoUpdateTime=00:30`, `autoUpdateTz=America/Los_Angeles`), and configures the nightly root-VM rotator schedule 30 minutes later (`01:00 PT`). Pass `--no-rotator` to skip the rotator schedule.
 
 ```bash
-# Default 24/7 cloud deployment (included 2 GB shape + persistent 89 MB cloud volume)
+# Default 24/7 cloud deployment + nightly root-VM rotator
 curl -fsSL https://raw.githubusercontent.com/mcavage/hermes-signal/main/scripts/setup-cloud.sh | bash
 
 # Example with overrides (leaner without browser, custom update time, external skills repo)
@@ -33,24 +33,17 @@ curl -fsSL https://raw.githubusercontent.com/mcavage/hermes-signal/main/scripts/
 - For a **local** sandbox instead of cloud: `sbx run --name hermes mcavage/hermes-signal:latest`.
 - Note: on Cloud, `sbx` prints `warning: kit storage at /home/agent/.hermes is not provisioned for cloud sandboxes` — this is expected; Signal keys and compact Hermes state live on the `-v hermes-data:/var/lib/hermes-signal` cloud volume.
 
-## 2. Optional: Unattended Root-VM Rotation
+## 2. Nightly Root-VM Rotation (included in `setup-cloud.sh`, or standalone)
 
-Container images (`hs-hermes`, `hs-signal`, `hs-browser`) already auto-upgrade in place daily at `autoUpdateTime` (default `00:30 PT`). To also rotate the root `sbx/shell` VM hands-free when a new DHI base publishes — without ever putting Docker Cloud credentials inside the Hermes sandbox — run `scripts/setup-rotator.sh` (or pass `--with-rotator` to `setup-cloud.sh`).
+Container images (`hs-hermes`, `hs-signal`, `hs-browser`) already auto-upgrade in place daily at `autoUpdateTime` (default `00:30 PT`). The rotator schedule rotates the root `sbx/shell` VM hands-free when a new DHI base publishes — running in a separate locked-down `shell` sandbox so Docker Cloud credentials never enter the Hermes sandbox.
 
 **Credential safety rules:**
 - NEVER commit, log, or echo `DOCKER_PAT`.
-- Ask the user to run `scripts/setup-rotator.sh` interactively (it prompts with `read -rsp` and cleans up its `0600` temp env file on exit) OR provide `DOCKER_USERNAME` / `DOCKER_PAT` via their own environment.
+- Ask the user to run `setup-cloud.sh` / `setup-rotator.sh` interactively (they read securely from `/dev/tty` and clean up their `0600` temp env file on exit) OR provide `DOCKER_USERNAME` / `DOCKER_PAT` via their own environment.
 
 ```bash
-# Sets up a locked-down `sbx --cloud schedule` on `shell` at 01:00 PT (30 min after 00:30 PT container updates)
+# Add or update just the rotator schedule later:
 curl -fsSL https://raw.githubusercontent.com/mcavage/hermes-signal/main/scripts/setup-rotator.sh | bash
-
-# If the user customized sandbox name, shape, update time, or kit args:
-curl -fsSL https://raw.githubusercontent.com/mcavage/hermes-signal/main/scripts/setup-rotator.sh | bash -s -- \
-  --name my-hermes \
-  --time 02:30 \
-  --timezone America/New_York \
-  --kit-arg hermes-signal.browser=false
 ```
 
 - Test the schedule immediately: `sbx --cloud schedule run rotate-hermes-24x7`

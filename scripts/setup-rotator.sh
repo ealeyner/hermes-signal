@@ -41,6 +41,7 @@ CRON_EXPR=""
 TIMEZONE="${HERMES_KIT_AUTOUPDATE_TZ:-America/Los_Angeles}"
 SCRIPT_REF="${ROTATE_SCRIPT_REF:-main}"
 DRY_RUN=0
+OPTIONAL=0
 KIT_ARGS=()
 
 die() { echo "setup-rotator: $*" >&2; exit 1; }
@@ -59,6 +60,7 @@ while [ "$#" -gt 0 ]; do
     --cron)          CRON_EXPR="${2:?--cron requires a 5-field cron expression}"; shift 2 ;;
     --timezone|--tz) TIMEZONE="${2:?--timezone requires an IANA timezone}"; shift 2 ;;
     --script-ref)    SCRIPT_REF="${2:?--script-ref requires a git ref}"; shift 2 ;;
+    --optional)      OPTIONAL=1; shift ;;
     --dry-run)       DRY_RUN=1; shift ;;
     -h|--help)
       sed -n '2,29p' "$0" | sed 's/^# \{0,1\}//'
@@ -77,16 +79,33 @@ fi
 
 if [ "$DRY_RUN" != 1 ]; then
   command -v sbx >/dev/null 2>&1 || die "sbx CLI not found (install from https://docs.docker.com/sandboxes-cli/install/)"
-  if [ -z "${DOCKER_USERNAME:-}" ]; then
-    [ -t 0 ] || die "set DOCKER_USERNAME (and DOCKER_PAT) in the environment for non-interactive setup"
-    read -r -p "Docker username (for scheduled rotator login): " DOCKER_USERNAME
+  if [ -z "${DOCKER_USERNAME:-}" ] || [ -z "${DOCKER_PAT:-}" ]; then
+    if [ -r /dev/tty ] && [ -w /dev/tty ]; then
+      echo
+      echo "Setting up nightly root-VM rotation schedule ('$SCHEDULE_NAME' at $ROTATE_TIME $TIMEZONE)."
+      [ "$OPTIONAL" = 1 ] && echo "Press Enter with an empty token to skip for now."
+      if [ -z "${DOCKER_USERNAME:-}" ]; then
+        read -r -p "Docker username: " DOCKER_USERNAME </dev/tty
+      fi
+      if [ -n "${DOCKER_USERNAME:-}" ] && [ -z "${DOCKER_PAT:-}" ]; then
+        read -r -s -p "Docker Personal Access Token (PAT): " DOCKER_PAT </dev/tty
+        echo >/dev/tty
+      fi
+    elif [ "$OPTIONAL" = 1 ]; then
+      echo "Skipping rotator schedule (no TTY and DOCKER_USERNAME/DOCKER_PAT not set)."
+      echo "Set it up anytime with: curl -fsSL https://raw.githubusercontent.com/mcavage/hermes-signal/main/scripts/setup-rotator.sh | bash"
+      exit 0
+    else
+      die "set DOCKER_USERNAME and DOCKER_PAT in the environment for non-interactive setup"
+    fi
   fi
-  if [ -z "${DOCKER_PAT:-}" ]; then
-    [ -t 0 ] || die "set DOCKER_PAT in the environment for non-interactive setup"
-    read -r -s -p "Docker Personal Access Token (PAT): " DOCKER_PAT
-    echo
+  if [ -z "${DOCKER_USERNAME:-}" ] || [ -z "${DOCKER_PAT:-}" ]; then
+    if [ "$OPTIONAL" = 1 ]; then
+      echo "Skipped rotator schedule (run scripts/setup-rotator.sh anytime to enable it)."
+      exit 0
+    fi
+    die "DOCKER_USERNAME and DOCKER_PAT are required"
   fi
-  [ -n "${DOCKER_USERNAME:-}" ] && [ -n "${DOCKER_PAT:-}" ] || die "DOCKER_USERNAME and DOCKER_PAT are required"
 fi
 
 # Build a minimal 0600 env file containing only credentials + non-default overrides.

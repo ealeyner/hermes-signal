@@ -43,16 +43,10 @@ Pass with `--kit-arg hermes-signal.<name>=<value>` (or via `scripts/setup-cloud.
 | **Containers** (`hs-hermes`, `hs-signal`, `hs-browser`) | `hermes-autoupdate` checks Docker Hub manifest digests through the proxy, saves state, and runs `hermes-containers upgrade` automatically | Daily at `00:30 PT` (`autoUpdateTime` / `autoUpdateTz`) |
 | **Root VM** (`sbx/shell` DHI base) | `hermes-autoupdate` alerts you on Signal when `WORKLOAD_IMAGE` moves forward; optional `scripts/setup-rotator.sh` automates recreate via a separate locked-down `sbx --cloud schedule` | Daily at `01:00 PT` (30 min after container updates) |
 
-Set up the optional root-VM rotator in your own Docker Sandboxes account:
+`scripts/setup-cloud.sh` configures both the 24/7 sandbox and the nightly root-VM rotator schedule by default (pass `--no-rotator` to skip). To configure or update just the rotator schedule later:
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/mcavage/hermes-signal/main/scripts/setup-rotator.sh | bash
-```
-
-Or combine initial deployment and rotator setup in one command:
-
-```bash
-curl -fsSL https://raw.githubusercontent.com/mcavage/hermes-signal/main/scripts/setup-cloud.sh | bash -s -- --with-rotator
 ```
 
 Options for `setup-rotator.sh`: `--name`, `--volume`, `--type`, `--ttl`, `--kit`, `--time HH:MM`, `--timezone TZ`, `--kit-arg KEY=VAL`, `--script-ref <sha>`, `--dry-run`.
