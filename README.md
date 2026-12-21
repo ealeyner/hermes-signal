@@ -41,6 +41,47 @@ sbx --cloud run --type included --ttl none --name hermes-24x7 \
 
 Cloud volumes save a snapshot when the sandbox exits, so always run `sbx --cloud stop hermes-24x7` before removing and recreating it (and `hermes-signal save` flushes state immediately if needed). You can also take a portable ~10–15 MB backup of Hermes state + Signal keys (excluding disposable caches) any time with `hermes-signal backup` and restore it into a new sandbox with `hermes-signal restore <archive.tar.gz>`.
 
+### Unattended root VM rotation (optional)
+
+Your container images (`hs-hermes`, `hs-signal`, `hs-browser`) already auto-upgrade in place every day at **00:30 PT** (configurable via `autoUpdateTime` and `autoUpdateTz`). When the root VM image (`sbx/shell` DHI base) moves forward, the sandbox alerts you on Signal. If you also want the root VM itself rotated hands-free — without ever putting Docker Cloud credentials inside your Hermes sandbox — create a separate, locked-down `shell` schedule in your own Docker Sandboxes account at **01:00 PT** (30 minutes after container auto-updates finish, so they never collide; adjust `--cron` and `--timezone` if you customized `autoUpdateTime`/`autoUpdateTz`):
+
+```bash
+# Store your Docker username/PAT in a local env file (never commit it)
+cat > /tmp/rotate.env <<'EOF'
+DOCKER_USERNAME=<your-docker-username>
+DOCKER_PAT=<your-docker-pat>
+SANDBOX_NAME=hermes-24x7
+SANDBOX_VOLUME=hermes-data
+SANDBOX_TYPE=included
+SANDBOX_TTL=none
+SANDBOX_KIT=mcavage/hermes-signal:latest
+# Optional: preserve any custom kit args (space-separated)
+# SANDBOX_KIT_ARGS="hermes-signal.autoUpdateTime=00:30 hermes-signal.autoUpdateTz=America/Los_Angeles"
+EOF
+
+sbx --cloud schedule create shell \
+  --name rotate-hermes \
+  --cron "0 1 * * *" \
+  --timezone America/Los_Angeles \
+  --type micro \
+  --env-file /tmp/rotate.env \
+  --allow-network raw.githubusercontent.com:443 \
+  --allow-network github.com:443 \
+  --allow-network objects.githubusercontent.com:443 \
+  --allow-network release-assets.githubusercontent.com:443 \
+  --allow-network api.sandboxes-cloud.docker.com:443 \
+  --allow-network hub.docker.com:443 \
+  --allow-network api.docker.com:443 \
+  --allow-network login.docker.com:443 \
+  --allow-network auth.docker.io:443 \
+  --allow-network registry-1.docker.io:443 \
+  --command 'curl -fsSL https://raw.githubusercontent.com/mcavage/hermes-signal/main/scripts/rotate-cloud-sandbox.sh | bash'
+
+rm -f /tmp/rotate.env
+```
+
+On nights when `sbx/shell` hasn't changed, [`scripts/rotate-cloud-sandbox.sh`](scripts/rotate-cloud-sandbox.sh) exits in ~2 seconds without touching your sandbox. When a newer root image is published, it runs `hermes-signal save`, stops the sandbox and waits until `stopped` (so `/var/lib/hermes-signal` snapshots cleanly), removes it, and recreates it detached with the same name, volume, and kit args. Because it runs in an ephemeral `shell` sandbox with no LLM and no Signal access, your Hermes sandbox stays completely credential-free. (Pin the URL to a commit SHA instead of `main` if you want immutable script pinning.)
+
 ## Link Signal
 
 From the sandbox shell (`sbx exec -it hermes bash`):
@@ -103,7 +144,9 @@ Pass with `--kit-arg hermes-signal.<name>=<value>`.
 
 | Argument | Default | |
 |---|---|---|
-| `autoUpdate` | `true` | check daily at 01:00 Pacific for newer DHI container images (auto-upgrades containers) and notify on Signal if the root `sbx/shell` image moved forward |
+| `autoUpdate` | `true` | check daily (default `00:30` PT) for newer DHI container images (auto-upgrades containers) and notify on Signal if the root `sbx/shell` image moved forward |
+| `autoUpdateTime` | `00:30` | daily time (`HH:MM`, 24h in `autoUpdateTz`) for in-place container updates (default `00:30` so an optional `01:00` root-VM rotator never collides) |
+| `autoUpdateTz` | `America/Los_Angeles` | IANA timezone for `autoUpdateTime` |
 | `browser` | `true` | run the isolated Chromium browser container (`false` skips pulling/running `hs-browser` for leaner pulls and lower memory) |
 | `signalMode` | `note-to-self` | `note-to-self` filters `hs-signal` so Hermes only ever sees/sends Note-to-Self messages and cannot read other chats, contacts, or groups; set `all` for a dedicated bot number |
 | `skillsRepo`, `skillsRef` | empty | an [agentskills.io](https://agentskills.io) repo mounted into Hermes and fast-forwarded on each start if clean |

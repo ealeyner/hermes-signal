@@ -1,6 +1,8 @@
 #!/bin/bash
-# Admin-plane auto-updater: runs daily at 01:00 Pacific (configurable via
-# HERMES_KIT_AUTOUPDATE_TZ / HERMES_KIT_AUTOUPDATE_HOUR).
+# Admin-plane auto-updater: runs daily at 00:30 Pacific (configurable via
+# kit args autoUpdateTime / autoUpdateTz -> HERMES_KIT_AUTOUPDATE_TIME /
+# HERMES_KIT_AUTOUPDATE_TZ; default 00:30 PT so an optional 01:00 PT root-VM
+# rotator schedule never collides).
 #
 # What it does every day:
 #   1. Checks Docker Hub (lightweight 2 KB manifest HEAD through the sandbox
@@ -21,7 +23,15 @@ set -uo pipefail
 export HOME="${HOME:-/home/agent}"
 
 TZ_NAME="${HERMES_KIT_AUTOUPDATE_TZ:-America/Los_Angeles}"
-HOUR="${HERMES_KIT_AUTOUPDATE_HOUR:-1}"
+# Default 00:30 PT so in-place container upgrades finish before an optional
+# 01:00 PT root-VM rotator schedule runs. Still honors legacy HOUR env var.
+if [ -n "${HERMES_KIT_AUTOUPDATE_TIME:-}" ]; then
+  UPDATE_TIME="$HERMES_KIT_AUTOUPDATE_TIME"
+elif [ -n "${HERMES_KIT_AUTOUPDATE_HOUR:-}" ]; then
+  UPDATE_TIME="$(printf '%02d:00' "$((10#${HERMES_KIT_AUTOUPDATE_HOUR}))")"
+else
+  UPDATE_TIME="00:30"
+fi
 RETRY_SECS=3600
 MAX_RETRIES=2
 MAX_LOG_BYTES=5242880
@@ -33,14 +43,15 @@ ctr_running() { [ "$(docker inspect -f '{{.State.Running}}' "$1" 2>/dev/null)" =
 image_ref() { sed -n "s/^$(echo "$1" | tr '[:lower:]' '[:upper:]')_IMAGE=//p" "$IMAGES_FILE" 2>/dev/null | head -n 1; }
 
 next_window() {
-  local now today tomorrow hh target
+  local now today tomorrow hh mm target
   now="$(date +%s)"
-  hh="$(printf '%02d' "$((10#${HOUR}))")"
+  hh="$(printf '%02d' "$((10#${UPDATE_TIME%%:*}))")"
+  mm="$(printf '%02d' "$((10#${UPDATE_TIME#*:}))")"
   today="$(TZ="$TZ_NAME" date +%F)"
-  target="$(TZ="$TZ_NAME" date -d "$today ${hh}:00:00" +%s 2>/dev/null || echo 0)"
+  target="$(TZ="$TZ_NAME" date -d "$today ${hh}:${mm}:00" +%s 2>/dev/null || echo 0)"
   if [ "$target" -le "$now" ]; then
     tomorrow="$(TZ="$TZ_NAME" date -d "$today +1 day" +%F 2>/dev/null || true)"
-    target="$(TZ="$TZ_NAME" date -d "$tomorrow ${hh}:00:00" +%s 2>/dev/null || echo $((now + 86400)))"
+    target="$(TZ="$TZ_NAME" date -d "$tomorrow ${hh}:${mm}:00" +%s 2>/dev/null || echo $((now + 86400)))"
   fi
   echo "$target"
 }
@@ -273,7 +284,7 @@ cur="$(cat "$STATE_FILE" 2>/dev/null || echo "")"
 if ! [[ "$cur" =~ ^[0-9]+$ ]] || [ "$cur" -le "$now" ] || [ "$cur" -gt $(( now + 93600 )) ]; then
   next_window > "$STATE_FILE"
 fi
-log "scheduler started (daily at $(printf '%02d:00' "$((10#${HOUR}))") $TZ_NAME; next: $(fmt_epoch "$(cat "$STATE_FILE")"))"
+log "scheduler started (daily at $UPDATE_TIME $TZ_NAME; next: $(fmt_epoch "$(cat "$STATE_FILE")"))"
 
 retries=0
 last_save=0

@@ -46,7 +46,7 @@ need "bootstrap prepared ~/.hermes cleanly" grep -q '^Hermes state directory rea
 need "hermes-python provides YAML for docker/inference" grep -q '^yaml ok$' <<<"$out"
 need "no 3 GB seed left in workload image" docker run --rm --entrypoint bash "$workload" -c 'test ! -e /opt/hermes-seed'
 need "admin scripts are present and valid" docker run --rm --entrypoint bash "$workload" -c 'for f in hermes-containers hermes-services hermes-signal hermes-autoupdate hermes-bootstrap; do bash -n /opt/hermes-signal/bin/$f; done'
-need "autoupdate computes next 01:00 PT window" docker run --rm --entrypoint bash "$workload" -c 'out="$(/opt/hermes-signal/bin/hermes-autoupdate --next)"; echo "$out"; grep -Eq "^[0-9]+ [0-9]{4}-[0-9]{2}-[0-9]{2} 01:00:00 P[SD]T$" <<<"$out"'
+need "autoupdate computes next 00:30 PT window" docker run --rm --entrypoint bash "$workload" -c 'out="$(/opt/hermes-signal/bin/hermes-autoupdate --next)"; echo "$out"; grep -Eq "^[0-9]+ [0-9]{4}-[0-9]{2}-[0-9]{2} 00:30:00 P[SD]T$" <<<"$out"'
 
 echo "== hermes container: DHI Python 3.14 + immutable Hermes"
 mkdir -p "$tmp/home"

@@ -61,7 +61,9 @@ Pass with `--kit-arg hermes-signal.<name>=<value>`.
 
 | Argument | Default | Meaning |
 |---|---|---|
-| `autoUpdate` | `true` | Check daily at 01:00 Pacific for newer DHI container images (auto-upgrades containers) and notify on Signal if the root `sbx/shell` image moved forward (`false` to opt out) |
+| `autoUpdate` | `true` | Check daily (default `00:30` PT) for newer DHI container images (auto-upgrades containers) and notify on Signal if the root `sbx/shell` image moved forward (`false` to opt out) |
+| `autoUpdateTime` | `00:30` | Daily time (`HH:MM`, 24h in `autoUpdateTz`) for in-place container updates |
+| `autoUpdateTz` | `America/Los_Angeles` | IANA timezone for `autoUpdateTime` |
 | `browser` | `true` | Run the isolated Chromium browser container (`false` skips pulling/running `hs-browser` for leaner pulls and lower memory) |
 | `signalMode` | `note-to-self` | `note-to-self` drops all non-Note-to-Self messages/contacts/groups inside `hs-signal`; use `all` for a dedicated bot number |
 | `skillsRepo` / `skillsRef` | empty | An [agentskills.io](https://agentskills.io) repo mounted into Hermes, fast-forwarded on each start if clean |

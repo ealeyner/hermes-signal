@@ -30,8 +30,18 @@ args:
   autoUpdate:
     default: "true"
     enum: ["true", "false"]
-    description: Check daily at 01:00 Pacific for updated Hermes/Signal/Browser DHI images (auto-upgrades containers) and notify on Signal if the root sandbox image moved forward
+    description: Check daily (default 00:30 PT) for updated Hermes/Signal/Browser DHI images (auto-upgrades containers) and notify on Signal if the root sandbox image moved forward
     env: HERMES_KIT_AUTOUPDATE
+  autoUpdateTime:
+    default: "00:30"
+    pattern: '^([01][0-9]|2[0-3]):[0-5][0-9]$'
+    description: Daily time (24h HH:MM in autoUpdateTz) for in-place container image updates (default 00:30 so an optional 01:00 root-VM rotator never collides)
+    env: HERMES_KIT_AUTOUPDATE_TIME
+  autoUpdateTz:
+    default: "America/Los_Angeles"
+    pattern: '^[A-Za-z0-9._/+-]+$'
+    description: IANA timezone for autoUpdateTime (default America/Los_Angeles)
+    env: HERMES_KIT_AUTOUPDATE_TZ
   hermesImage:
     default: docker.io/mcavage/hermes-signal-runtime:hermes
     description: Image for the Hermes container (DHI Python 3.14 + Hermes Agent). Must be public; the sandbox's Docker engine pulls it anonymously.
@@ -164,7 +174,7 @@ capabilities:
           user: "1000"
           # Proxy vars are listed explicitly: hook env is deny-by-default and the
           # containers get their egress settings from here.
-          env: [HOME, HERMES_HOME, HERMES_KIT_AUTOUPDATE, HERMES_KIT_BROWSER, HERMES_KIT_SIGNAL_MODE, HERMES_KIT_SKILLS_REPO, HERMES_KIT_SKILLS_REF, WORKSPACE_DIR, NODE_USE_ENV_PROXY, SSL_CERT_FILE, REQUESTS_CA_BUNDLE, HTTPS_PROXY, HTTP_PROXY, NO_PROXY, https_proxy, http_proxy, no_proxy, JAVA_TOOL_OPTIONS]
+          env: [HOME, HERMES_HOME, HERMES_KIT_AUTOUPDATE, HERMES_KIT_AUTOUPDATE_TIME, HERMES_KIT_AUTOUPDATE_TZ, HERMES_KIT_BROWSER, HERMES_KIT_SIGNAL_MODE, HERMES_KIT_SKILLS_REPO, HERMES_KIT_SKILLS_REF, WORKSPACE_DIR, NODE_USE_ENV_PROXY, SSL_CERT_FILE, REQUESTS_CA_BUNDLE, HTTPS_PROXY, HTTP_PROXY, NO_PROXY, https_proxy, http_proxy, no_proxy, JAVA_TOOL_OPTIONS]
           description: Start the signal, Hermes, and optional browser containers
 
   - type: com.docker.sandbox/agent-context@1

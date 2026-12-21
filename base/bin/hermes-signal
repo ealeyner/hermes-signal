@@ -122,14 +122,14 @@ cmd_doctor() {
   check "gateway RUNNING" "gwctl status hermes-gateway | grep -q RUNNING" "hermes-signal logs gateway (exit 78 = no platform configured yet)"
   gpid="$(gwctl pid hermes-gateway 2>/dev/null)"
   check "gateway process has HTTPS_PROXY" "$H sh -c \"tr '\\0' '\\n' < /proc/$gpid/environ | grep -qiE '^https_proxy=.+'\"" "container was created without proxy env; hermes-containers up"
-  local apid=""
+  local apid="" utime="${HERMES_KIT_AUTOUPDATE_TIME:-00:30}" tz="${HERMES_KIT_AUTOUPDATE_TZ:-America/Los_Angeles}"
   [ -f "$HS_AUTOUPDATE_PID" ] && apid="$(cat "$HS_AUTOUPDATE_PID" 2>/dev/null || true)"
   if [[ "$apid" =~ ^[0-9]+$ ]] && kill -0 "$apid" 2>/dev/null; then
-    local nx tz="${HERMES_KIT_AUTOUPDATE_TZ:-America/Los_Angeles}"
+    local nx
     nx="$(cat "$HS_AUTOUPDATE_DIR/next" 2>/dev/null || true)"
-    [[ "$nx" =~ ^[0-9]+$ ]] && echo "        auto-update (01:00 PT): on, next check $(TZ="$tz" date -d "@$nx" '+%Y-%m-%d %H:%M %Z' 2>/dev/null || echo "epoch $nx")"
+    [[ "$nx" =~ ^[0-9]+$ ]] && echo "        auto-update ($utime $tz): on, next check $(TZ="$tz" date -d "@$nx" '+%Y-%m-%d %H:%M %Z' 2>/dev/null || echo "epoch $nx")"
   else
-    echo "        auto-update (01:00 PT): off (kit arg autoUpdate=false, or daemon not running)"
+    echo "        auto-update ($utime $tz): off (kit arg autoUpdate=false, or daemon not running)"
   fi
   if [ -s "$HS_ROOT_UPDATE_FILE" ]; then
     echo "        root image update available: $(cat "$HS_ROOT_UPDATE_FILE") (recreate sandbox to apply)"
