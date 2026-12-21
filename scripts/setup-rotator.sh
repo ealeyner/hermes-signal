@@ -135,6 +135,16 @@ PY
     DOCKER_USERNAME="$u"
     DETECTED_USER_SRC="$src"
   fi
+  # macOS fallback (works even with standalone `sbx` and no Docker Desktop /
+  # docker-credential-* installed; metadata-only lookup, never prompts Keychain).
+  if [ -z "${DOCKER_USERNAME:-}" ] && command -v security >/dev/null 2>&1; then
+    u="$(security find-internet-password -s index.docker.io 2>/dev/null \
+      | sed -n 's/^[[:space:]]*"acct"<blob>="\([^"]*\)"/\1/p' | head -n1 || true)"
+    if [ -n "$u" ]; then
+      DOCKER_USERNAME="$u"
+      DETECTED_USER_SRC="macOS Keychain (index.docker.io)"
+    fi
+  fi
 }
 
 while [ "$#" -gt 0 ]; do
