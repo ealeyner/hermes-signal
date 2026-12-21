@@ -137,8 +137,10 @@ docker_create() {
 }
 
 create_signal() {
+  # Each signal-cli process unpacks ~32 MB of libsignal (plus SQLite) into /tmp,
+  # and `link` overlaps with the daemon: two copies don't fit in 64 MB.
   local img="$1" flags=() mem=512m tmpfs=128m; mapfile -t flags < <(common_flags)
-  if low_mem; then mem=384m; tmpfs=64m; fi
+  if low_mem; then mem=384m; fi
   docker_create --name "$HS_SIGNAL_CTR" "${flags[@]}" \
     --hostname signal --network-alias signal \
     --user 1001:1001 --memory "$mem" --pids-limit 256 \

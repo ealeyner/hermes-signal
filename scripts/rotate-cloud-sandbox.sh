@@ -27,6 +27,7 @@
 #   SANDBOX_TTL       Sandbox TTL (default: none)
 #   SANDBOX_KIT_ARGS  Optional space-separated kit args, e.g.
 #                     "hermes-signal.browser=false hermes-signal.signalMode=all"
+#   SANDBOX_ALLOW_NETWORK  Optional space-separated extra hosts the sandbox may reach
 #   DOCKER_USERNAME   Docker Hub username (needed for non-interactive CI/schedule login)
 #   DOCKER_PAT        Docker Personal Access Token (needed for CI/schedule login)
 #   FORCE_ROTATE      Set to 1 to rotate even if the root image digest is unchanged
@@ -38,6 +39,7 @@ SANDBOX_KIT="${SANDBOX_KIT:-mcavage/hermes-signal:latest}"
 SANDBOX_TYPE="${SANDBOX_TYPE:-included}"
 SANDBOX_TTL="${SANDBOX_TTL:-none}"
 SANDBOX_KIT_ARGS="${SANDBOX_KIT_ARGS:-}"
+SANDBOX_ALLOW_NETWORK="${SANDBOX_ALLOW_NETWORK:-}"
 FORCE_ROTATE="${FORCE_ROTATE:-0}"
 
 log() { printf '%s rotate: %s\n' "$(date -u +%FT%TZ)" "$*"; }
@@ -148,6 +150,11 @@ args=(--cloud run --detach --type "$SANDBOX_TYPE" --ttl "$SANDBOX_TTL" --name "$
 if [ -n "$SANDBOX_KIT_ARGS" ]; then
   for kv in $SANDBOX_KIT_ARGS; do
     args+=(--kit-arg "$kv")
+  done
+fi
+if [ -n "$SANDBOX_ALLOW_NETWORK" ]; then
+  for host in $SANDBOX_ALLOW_NETWORK; do
+    args+=(--allow-network "$host")
   done
 fi
 args+=("$SANDBOX_KIT")

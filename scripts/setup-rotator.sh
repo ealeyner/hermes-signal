@@ -17,6 +17,7 @@
 #   --ttl TTL               Sandbox TTL (default: none)
 #   --kit REF               Kit reference (default: mcavage/hermes-signal:latest)
 #   --kit-arg KEY=VAL       Kit arg to preserve on recreate (repeatable)
+#   --allow-network HOST    Extra host[:port] to allow on the recreated sandbox (repeatable)
 #   --schedule-name NAME    Schedule name (default: rotate-<name>)
 #   --time HH:MM            Daily rotation time in 24h format (default: 01:00;
 #                           set 30 min after hermes-signal.autoUpdateTime)
@@ -43,6 +44,7 @@ SCRIPT_REF="${ROTATE_SCRIPT_REF:-main}"
 DRY_RUN=0
 OPTIONAL=0
 KIT_ARGS=()
+ALLOW_NETWORK=()
 DETECTED_USER_SRC=""
 
 die() { echo "setup-rotator: $*" >&2; exit 1; }
@@ -156,6 +158,7 @@ while [ "$#" -gt 0 ]; do
     --ttl)           SANDBOX_TTL="${2:?--ttl requires a value}"; shift 2 ;;
     --kit)           SANDBOX_KIT="${2:?--kit requires a value}"; shift 2 ;;
     --kit-arg)       KIT_ARGS+=("${2:?--kit-arg requires KEY=VAL}"); shift 2 ;;
+    --allow-network) ALLOW_NETWORK+=("${2:?--allow-network requires a host}"); shift 2 ;;
     --schedule-name) SCHEDULE_NAME="${2:?--schedule-name requires a value}"; shift 2 ;;
     --time)          ROTATE_TIME="${2:?--time requires HH:MM}"; shift 2 ;;
     --cron)          CRON_EXPR="${2:?--cron requires a 5-field cron expression}"; shift 2 ;;
@@ -164,7 +167,7 @@ while [ "$#" -gt 0 ]; do
     --optional)      OPTIONAL=1; shift ;;
     --dry-run)       DRY_RUN=1; shift ;;
     -h|--help)
-      sed -n '2,29p' "$0" | sed 's/^# \{0,1\}//'
+      sed -n '2,31p' "$0" | sed 's/^# \{0,1\}//'
       exit 0 ;;
     *) die "unknown option: $1 (see --help)" ;;
   esac
@@ -249,6 +252,9 @@ trap 'rm -f "$envfile"' EXIT
   [ "$SANDBOX_KIT"    != "mcavage/hermes-signal:latest" ] && printf 'SANDBOX_KIT=%s\n' "$SANDBOX_KIT"
   if [ "${#KIT_ARGS[@]}" -gt 0 ]; then
     printf 'SANDBOX_KIT_ARGS=%s\n' "${KIT_ARGS[*]}"
+  fi
+  if [ "${#ALLOW_NETWORK[@]}" -gt 0 ]; then
+    printf 'SANDBOX_ALLOW_NETWORK=%s\n' "${ALLOW_NETWORK[*]}"
   fi
 } > "$envfile"
 

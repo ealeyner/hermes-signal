@@ -30,6 +30,8 @@ curl -fsSL https://raw.githubusercontent.com/mcavage/hermes-signal/main/scripts/
 ```
 
 - Pass `--dry-run` first if the user wants to preview the exact `sbx` commands.
+- If create fails with `included_grant_unavailable`, the account (or the organization `sbx` uses) has no included sandbox. `--type micro` is the same size but **billed**, so ask the user first.
+- Extra egress hosts: pass `--allow-network HOST` (repeatable) at create. Some organizations don't accept a sandbox's own rules later.
 - For a **local** sandbox instead of cloud: `sbx run --name hermes mcavage/hermes-signal:latest`.
 - Note: on Cloud, `sbx` prints `warning: kit storage at /home/agent/.hermes is not provisioned for cloud sandboxes` — this is expected; Signal keys and compact Hermes state live on the `-v hermes-data:/var/lib/hermes-signal` cloud volume.
 
