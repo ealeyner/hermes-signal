@@ -1,0 +1,176 @@
+#!/bin/bash
+# Create (or update) a locked-down `sbx --cloud schedule` that rotates your
+# hermes-signal cloud sandbox whenever its root sbx/shell DHI image updates.
+#
+# Runs in a separate ephemeral `shell` sandbox in your own Docker Sandboxes
+# account (no LLM, no Signal access, strict egress allowlist) so your Hermes
+# sandbox never holds Docker Cloud credentials.
+#
+# Usage:
+#   scripts/setup-rotator.sh [options]
+#   curl -fsSL https://raw.githubusercontent.com/mcavage/hermes-signal/main/scripts/setup-rotator.sh | bash -s -- [options]
+#
+# Options (all have sensible defaults):
+#   --name NAME             Sandbox name to rotate (default: hermes-24x7)
+#   --volume VOL            Cloud volume name, or "none" (default: hermes-data)
+#   --type SHAPE            Cloud shape (default: included)
+#   --ttl TTL               Sandbox TTL (default: none)
+#   --kit REF               Kit reference (default: mcavage/hermes-signal:latest)
+#   --kit-arg KEY=VAL       Kit arg to preserve on recreate (repeatable)
+#   --schedule-name NAME    Schedule name (default: rotate-<name>)
+#   --time HH:MM            Daily rotation time in 24h format (default: 01:00;
+#                           set 30 min after hermes-signal.autoUpdateTime)
+#   --cron EXPR             Override 5-field cron expression directly
+#   --timezone TZ           IANA timezone (default: America/Los_Angeles)
+#   --script-ref REF        Git branch/tag/SHA for rotate-cloud-sandbox.sh (default: main)
+#   --dry-run               Print the sbx command without running it
+#
+# Auth (for the scheduled runner; prompted if unset and interactive):
+#   DOCKER_USERNAME         Docker username
+#   DOCKER_PAT              Docker Personal Access Token
+set -euo pipefail
+
+SANDBOX_NAME="${SANDBOX_NAME:-hermes-24x7}"
+SANDBOX_VOLUME="${SANDBOX_VOLUME:-hermes-data}"
+SANDBOX_TYPE="${SANDBOX_TYPE:-included}"
+SANDBOX_TTL="${SANDBOX_TTL:-none}"
+SANDBOX_KIT="${SANDBOX_KIT:-mcavage/hermes-signal:latest}"
+SCHEDULE_NAME=""
+ROTATE_TIME="01:00"
+CRON_EXPR=""
+TIMEZONE="${HERMES_KIT_AUTOUPDATE_TZ:-America/Los_Angeles}"
+SCRIPT_REF="${ROTATE_SCRIPT_REF:-main}"
+DRY_RUN=0
+KIT_ARGS=()
+
+die() { echo "setup-rotator: $*" >&2; exit 1; }
+
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    --name)          SANDBOX_NAME="${2:?--name requires a value}"; shift 2 ;;
+    --volume)        SANDBOX_VOLUME="${2:?--volume requires a value}"; shift 2 ;;
+    --no-volume)     SANDBOX_VOLUME="none"; shift ;;
+    --type)          SANDBOX_TYPE="${2:?--type requires a value}"; shift 2 ;;
+    --ttl)           SANDBOX_TTL="${2:?--ttl requires a value}"; shift 2 ;;
+    --kit)           SANDBOX_KIT="${2:?--kit requires a value}"; shift 2 ;;
+    --kit-arg)       KIT_ARGS+=("${2:?--kit-arg requires KEY=VAL}"); shift 2 ;;
+    --schedule-name) SCHEDULE_NAME="${2:?--schedule-name requires a value}"; shift 2 ;;
+    --time)          ROTATE_TIME="${2:?--time requires HH:MM}"; shift 2 ;;
+    --cron)          CRON_EXPR="${2:?--cron requires a 5-field cron expression}"; shift 2 ;;
+    --timezone|--tz) TIMEZONE="${2:?--timezone requires an IANA timezone}"; shift 2 ;;
+    --script-ref)    SCRIPT_REF="${2:?--script-ref requires a git ref}"; shift 2 ;;
+    --dry-run)       DRY_RUN=1; shift ;;
+    -h|--help)
+      sed -n '2,29p' "$0" | sed 's/^# \{0,1\}//'
+      exit 0 ;;
+    *) die "unknown option: $1 (see --help)" ;;
+  esac
+done
+
+[ -n "$SCHEDULE_NAME" ] || SCHEDULE_NAME="rotate-${SANDBOX_NAME}"
+
+if [ -z "$CRON_EXPR" ]; then
+  [[ "$ROTATE_TIME" =~ ^([01][0-9]|2[0-3]):([0-5][0-9])$ ]] \
+    || die "--time must be 24-hour HH:MM (got '$ROTATE_TIME')"
+  CRON_EXPR="$((10#${BASH_REMATCH[2]})) $((10#${BASH_REMATCH[1]})) * * *"
+fi
+
+if [ "$DRY_RUN" != 1 ]; then
+  command -v sbx >/dev/null 2>&1 || die "sbx CLI not found (install from https://docs.docker.com/sandboxes-cli/install/)"
+  if [ -z "${DOCKER_USERNAME:-}" ]; then
+    [ -t 0 ] || die "set DOCKER_USERNAME (and DOCKER_PAT) in the environment for non-interactive setup"
+    read -r -p "Docker username (for scheduled rotator login): " DOCKER_USERNAME
+  fi
+  if [ -z "${DOCKER_PAT:-}" ]; then
+    [ -t 0 ] || die "set DOCKER_PAT in the environment for non-interactive setup"
+    read -r -s -p "Docker Personal Access Token (PAT): " DOCKER_PAT
+    echo
+  fi
+  [ -n "${DOCKER_USERNAME:-}" ] && [ -n "${DOCKER_PAT:-}" ] || die "DOCKER_USERNAME and DOCKER_PAT are required"
+fi
+
+# Build a minimal 0600 env file containing only credentials + non-default overrides.
+umask 077
+envfile="$(mktemp /tmp/hermes-rotate-env.XXXXXX)"
+trap 'rm -f "$envfile"' EXIT
+{
+  printf 'DOCKER_USERNAME=%s\n' "${DOCKER_USERNAME:-<your-docker-username>}"
+  printf 'DOCKER_PAT=%s\n' "${DOCKER_PAT:-<your-docker-pat>}"
+  [ "$SANDBOX_NAME"   != "hermes-24x7" ]                && printf 'SANDBOX_NAME=%s\n' "$SANDBOX_NAME"
+  [ "$SANDBOX_VOLUME" != "hermes-data" ]                && printf 'SANDBOX_VOLUME=%s\n' "$SANDBOX_VOLUME"
+  [ "$SANDBOX_TYPE"   != "included" ]                   && printf 'SANDBOX_TYPE=%s\n' "$SANDBOX_TYPE"
+  [ "$SANDBOX_TTL"    != "none" ]                       && printf 'SANDBOX_TTL=%s\n' "$SANDBOX_TTL"
+  [ "$SANDBOX_KIT"    != "mcavage/hermes-signal:latest" ] && printf 'SANDBOX_KIT=%s\n' "$SANDBOX_KIT"
+  if [ "${#KIT_ARGS[@]}" -gt 0 ]; then
+    printf 'SANDBOX_KIT_ARGS=%s\n' "${KIT_ARGS[*]}"
+  fi
+} > "$envfile"
+
+SCRIPT_URL="https://raw.githubusercontent.com/mcavage/hermes-signal/${SCRIPT_REF}/scripts/rotate-cloud-sandbox.sh"
+
+ALLOWED_HOSTS=(
+  raw.githubusercontent.com:443
+  github.com:443
+  objects.githubusercontent.com:443
+  release-assets.githubusercontent.com:443
+  api.sandboxes-cloud.docker.com:443
+  hub.docker.com:443
+  api.docker.com:443
+  login.docker.com:443
+  auth.docker.io:443
+  registry-1.docker.io:443
+)
+
+common_args=(
+  --name "$SCHEDULE_NAME"
+  --description "Rotate $SANDBOX_NAME when its root sbx/shell DHI image updates"
+  --cron "$CRON_EXPR"
+  --timezone "$TIMEZONE"
+  --type micro
+  --env-file "$envfile"
+)
+for host in "${ALLOWED_HOSTS[@]}"; do
+  common_args+=(--allow-network "$host")
+done
+common_args+=(--command "curl -fsSL ${SCRIPT_URL} | bash")
+
+if [ "$DRY_RUN" = 1 ]; then
+  echo "Env file contents:"
+  sed 's/^/  /' "$envfile"
+  echo
+  printf 'sbx --cloud schedule create shell'
+  printf ' %q' "${common_args[@]}"
+  echo
+  exit 0
+fi
+
+# Update if a schedule with the same name already exists; otherwise create it.
+existing_id=""
+if sbx --cloud schedule ls --json >/dev/null 2>&1; then
+  existing_id="$(sbx --cloud schedule ls --json 2>/dev/null \
+    | python3 -c '
+import json, sys
+name = sys.argv[1]
+data = json.load(sys.stdin)
+items = data if isinstance(data, list) else data.get("schedules", data.get("items", []))
+for s in items:
+    if isinstance(s, dict) and s.get("name") == name:
+        print(s.get("id", ""))
+        break
+' "$SCHEDULE_NAME" 2>/dev/null || true)"
+fi
+
+if [ -n "$existing_id" ]; then
+  echo "Updating existing schedule '$SCHEDULE_NAME' ($existing_id) ..."
+  sbx --cloud schedule update "$existing_id" shell "${common_args[@]}"
+else
+  echo "Creating schedule '$SCHEDULE_NAME' (cron: '$CRON_EXPR' $TIMEZONE) ..."
+  sbx --cloud schedule create shell "${common_args[@]}"
+fi
+
+echo
+echo "Rotator schedule '$SCHEDULE_NAME' configured."
+echo "  Target sandbox: $SANDBOX_NAME (volume: $SANDBOX_VOLUME, type: $SANDBOX_TYPE, ttl: $SANDBOX_TTL)"
+echo "  Cadence:        cron '$CRON_EXPR' ($TIMEZONE)"
+echo "  Test now:       sbx --cloud schedule run $SCHEDULE_NAME"
+echo "  Inspect runs:   sbx --cloud schedule runs $SCHEDULE_NAME"

@@ -1,0 +1,87 @@
+# Operations & Configuration
+
+## Cloud persistence (24/7 sandboxes)
+
+On Cloud, kit `volume@1` storage isn't provisioned (`kit storage … is not provisioned` is expected), so `~/.hermes` lives on the sandbox's 9.9 GB root disk across stop/resume.
+
+To keep your Signal link and Hermes user state (~3.5 MB: skills, memories, cron, scripts, `config.yaml`, `.env`, SQLite DBs) across sandbox deletes and recreates, attach one 89 MB managed cloud volume at `/var/lib/hermes-signal`:
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/mcavage/hermes-signal/main/scripts/setup-cloud.sh | bash
+```
+
+What the volume stores:
+- `/var/lib/hermes-signal/signal-cli/` — Signal identity keys (uid `1001`, bind-mounted only into `hs-signal`).
+- `/var/lib/hermes-signal/hermes-state.tar.gz` — compact Hermes user-state archive, auto-saved every 30 minutes and on `hermes-services stop`, auto-restored on recreate by `hermes-bootstrap`.
+
+Cloud volumes snapshot **on sandbox exit**, so always stop cleanly before removing a sandbox:
+
+```bash
+sbx --cloud exec hermes-24x7 hermes-signal save
+sbx --cloud stop hermes-24x7     # wait until status is stopped
+sbx --cloud rm --force hermes-24x7
+```
+
+## Kit arguments
+
+Pass with `--kit-arg hermes-signal.<name>=<value>` (or via `scripts/setup-cloud.sh` flags):
+
+| Argument | Default | Description |
+|---|---|---|
+| `autoUpdate` | `true` | Check daily for newer DHI container images (`hermes`, `signal`, `browser`), auto-upgrade containers in place, and alert on Signal if the root `sbx/shell` image moved forward |
+| `autoUpdateTime` | `00:30` | Daily 24h `HH:MM` time in `autoUpdateTz` for in-place container updates (default `00:30` so an optional `01:00` root-VM rotator never collides) |
+| `autoUpdateTz` | `America/Los_Angeles` | IANA timezone for `autoUpdateTime` |
+| `browser` | `true` | Run the isolated Chromium container (`false` skips pulling/running `hs-browser` for leaner pulls and lower memory) |
+| `signalMode` | `note-to-self` | `note-to-self` drops all non-Note-to-Self chats/contacts/groups inside `hs-signal` before Hermes ever sees them; set `all` for a dedicated bot number |
+| `skillsRepo` | empty | Git URL of an [agentskills.io](https://agentskills.io) skills repo mounted via `skills.external_dirs` and fast-forwarded on each start if clean |
+| `skillsRef` | empty | Branch or tag of `skillsRepo` (empty = default branch) |
+
+## Daily self-updates & unattended root-VM rotation
+
+| Layer | How it updates | Default schedule |
+|---|---|---|
+| **Containers** (`hs-hermes`, `hs-signal`, `hs-browser`) | `hermes-autoupdate` checks Docker Hub manifest digests through the proxy, saves state, and runs `hermes-containers upgrade` automatically | Daily at `00:30 PT` (`autoUpdateTime` / `autoUpdateTz`) |
+| **Root VM** (`sbx/shell` DHI base) | `hermes-autoupdate` alerts you on Signal when `WORKLOAD_IMAGE` moves forward; optional `scripts/setup-rotator.sh` automates recreate via a separate locked-down `sbx --cloud schedule` | Daily at `01:00 PT` (30 min after container updates) |
+
+Set up the optional root-VM rotator in your own Docker Sandboxes account:
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/mcavage/hermes-signal/main/scripts/setup-rotator.sh | bash
+```
+
+Or combine initial deployment and rotator setup in one command:
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/mcavage/hermes-signal/main/scripts/setup-cloud.sh | bash -s -- --with-rotator
+```
+
+Options for `setup-rotator.sh`: `--name`, `--volume`, `--type`, `--ttl`, `--kit`, `--time HH:MM`, `--timezone TZ`, `--kit-arg KEY=VAL`, `--script-ref <sha>`, `--dry-run`.
+
+## Day-2 commands
+
+Run from the sandbox admin shell (`sbx exec -it <name> bash` or `sbx --cloud exec <name> ...`):
+
+| Task | Command |
+|---|---|
+| Link Signal (QR) | `hermes-signal link +15551234567 [device-name]` |
+| Configure allowlist | `hermes-signal allow +15551234567,+15557654321` |
+| End-to-end health + lockdown check | `hermes-signal doctor` |
+| Service status + pending root notice | `hermes-signal status` |
+| Check & apply image updates now | `hermes-signal update` |
+| Force-pull & recreate containers | `hermes-signal upgrade` |
+| Flush Hermes state to cloud volume | `hermes-signal save` |
+| Portable backup / restore | `hermes-signal backup [out.tar.gz]` · `hermes-signal restore <archive.tar.gz>` |
+| Logs | `hermes-signal logs gateway\|signal\|browser\|bootstrap\|autoupdate` |
+| Restart | `hermes gateway restart` · `hermes-signal restart signal\|browser\|gateway\|all` |
+| Forget local Signal link | `hermes-signal reset` |
+| Container shell / debug | `hermes-containers status \| logs <role> \| shell <role> \| check` |
+
+## Models & keys
+
+Models come from **Docker AI Models** via the bundled `docker/inference` mixin (`provider: custom:docker-managed`, billed to your `sbx login` account through the host credential proxy). Zero provider API keys live inside the sandbox.
+
+To switch models or use a different provider, run `hermes model` inside the container (any key you enter is stored in `~/.hermes/.env`; add any extra provider hosts to the network policy). Hermes's first-run telemetry prompt is answered **off** automatically (`hermes setup telemetry` changes it).
+
+## Skills
+
+`skillsRepo` mounts an [agentskills.io](https://agentskills.io) repo (`SKILL.md` layout) via Hermes's `skills.external_dirs`. `hermes-skills-sync` clones it to `~/.hermes/external-skills/` and fast-forwards on start only when the checkout is clean (if Hermes patched an external skill in place, sync pauses and tells you to inspect `git diff`). Skills Hermes creates itself live in `~/.hermes/skills/`.

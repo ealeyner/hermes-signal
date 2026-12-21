@@ -19,21 +19,21 @@
 #   4. Removes the stopped sandbox and recreates it detached with the same name,
 #      volume, shape, TTL, and kit args on the newest kit.
 #
-# Configuration via environment variables:
+# Configuration via environment variables (all optional except DOCKER_* in CI):
 #   SANDBOX_NAME      Name of the cloud sandbox to rotate (default: hermes-24x7)
-#   SANDBOX_VOLUME    Cloud volume mounted at /var/lib/hermes-signal (e.g. hermes-data)
+#   SANDBOX_VOLUME    Cloud volume mounted at /var/lib/hermes-signal (default: hermes-data; set "none" for no volume)
 #   SANDBOX_KIT       Kit reference to launch (default: mcavage/hermes-signal:latest)
 #   SANDBOX_TYPE      Cloud shape (default: included; or micro/small/medium/large/xl)
 #   SANDBOX_TTL       Sandbox TTL (default: none)
 #   SANDBOX_KIT_ARGS  Optional space-separated kit args, e.g.
-#                     "hermes-signal.browser=true hermes-signal.signalMode=note-to-self"
+#                     "hermes-signal.browser=false hermes-signal.signalMode=all"
 #   DOCKER_USERNAME   Docker Hub username (needed for non-interactive CI/schedule login)
 #   DOCKER_PAT        Docker Personal Access Token (needed for CI/schedule login)
 #   FORCE_ROTATE      Set to 1 to rotate even if the root image digest is unchanged
 set -euo pipefail
 
 SANDBOX_NAME="${SANDBOX_NAME:-hermes-24x7}"
-SANDBOX_VOLUME="${SANDBOX_VOLUME:-}"
+SANDBOX_VOLUME="${SANDBOX_VOLUME:-hermes-data}"
 SANDBOX_KIT="${SANDBOX_KIT:-mcavage/hermes-signal:latest}"
 SANDBOX_TYPE="${SANDBOX_TYPE:-included}"
 SANDBOX_TTL="${SANDBOX_TTL:-none}"
@@ -144,7 +144,7 @@ sbx --cloud rm --force "$SANDBOX_NAME"
 
 # 4. Recreate detached on the latest kit with the same volume, shape, TTL, and kit args.
 args=(--cloud run --detach --type "$SANDBOX_TYPE" --ttl "$SANDBOX_TTL" --name "$SANDBOX_NAME")
-[ -n "$SANDBOX_VOLUME" ] && args+=(-v "${SANDBOX_VOLUME}:/var/lib/hermes-signal")
+[ -n "$SANDBOX_VOLUME" ] && [ "$SANDBOX_VOLUME" != "none" ] && args+=(-v "${SANDBOX_VOLUME}:/var/lib/hermes-signal")
 if [ -n "$SANDBOX_KIT_ARGS" ]; then
   for kv in $SANDBOX_KIT_ARGS; do
     args+=(--kit-arg "$kv")
