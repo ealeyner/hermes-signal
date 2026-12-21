@@ -11,7 +11,7 @@
 #   curl -fsSL https://raw.githubusercontent.com/mcavage/hermes-signal/main/scripts/setup-rotator.sh | bash -s -- [options]
 #
 # Options (all have sensible defaults):
-#   --name NAME             Sandbox name to rotate (default: hermes-24x7)
+#   --name NAME             Sandbox name to rotate (default: hermes-signal)
 #   --volume VOL            Cloud volume name, or "none" (default: hermes-data)
 #   --type SHAPE            Cloud shape (default: included)
 #   --ttl TTL               Sandbox TTL (default: none)
@@ -30,7 +30,7 @@
 #   DOCKER_PAT              Docker Personal Access Token
 set -euo pipefail
 
-SANDBOX_NAME="${SANDBOX_NAME:-hermes-24x7}"
+SANDBOX_NAME="${SANDBOX_NAME:-hermes-signal}"
 SANDBOX_VOLUME="${SANDBOX_VOLUME:-hermes-data}"
 SANDBOX_TYPE="${SANDBOX_TYPE:-included}"
 SANDBOX_TTL="${SANDBOX_TTL:-none}"
@@ -43,8 +43,57 @@ SCRIPT_REF="${ROTATE_SCRIPT_REF:-main}"
 DRY_RUN=0
 OPTIONAL=0
 KIT_ARGS=()
+DETECTED_USER_SRC=""
+DETECTED_PAT_SRC=""
 
 die() { echo "setup-rotator: $*" >&2; exit 1; }
+
+# Auto-detect Docker username and long-lived PAT (dckr_pat_*) from Docker's
+# credential store (~/.docker/config.json -> credsStore / auths) so signed-in
+# users don't have to re-enter credentials. Never auto-uses short-lived OAuth
+# JWTs (eyJ...), which would expire before the nightly schedule runs.
+detect_docker_creds() {
+  local cfg="${DOCKER_CONFIG:-$HOME/.docker}/config.json"
+  [ -r "$cfg" ] || return 0
+  command -v python3 >/dev/null 2>&1 || return 0
+  local res u="" s="" src=""
+  res="$(python3 - "$cfg" <<'PY' 2>/dev/null || true
+import base64, json, shutil, subprocess, sys
+cfg = json.load(open(sys.argv[1]))
+server = "https://index.docker.io/v1/"
+store = (cfg.get("credHelpers") or {}).get(server) or cfg.get("credsStore") or ""
+u = s = src = ""
+if store:
+    helper = shutil.which(f"docker-credential-{store}")
+    if helper:
+        p = subprocess.run([helper, "get"], input=server + "\n", text=True, capture_output=True)
+        if p.returncode == 0 and p.stdout.strip():
+            d = json.loads(p.stdout)
+            u = (d.get("Username") or "").strip()
+            s = (d.get("Secret") or "").strip()
+            src = f"docker-credential-{store}"
+if not u:
+    auth = ((cfg.get("auths") or {}).get(server) or {}).get("auth") or ""
+    if auth:
+        raw = base64.b64decode(auth).decode("utf-8", errors="ignore")
+        if ":" in raw:
+            u, s = raw.split(":", 1)
+            src = sys.argv[1]
+if not s.startswith("dckr_pat_"):
+    s = ""
+print(f"{u}\t{s}\t{src}")
+PY
+)"
+  IFS=$'\t' read -r u s src <<<"$res"
+  if [ -z "${DOCKER_USERNAME:-}" ] && [ -n "$u" ]; then
+    DOCKER_USERNAME="$u"
+    DETECTED_USER_SRC="$src"
+  fi
+  if [ -z "${DOCKER_PAT:-}" ] && [ -n "$s" ]; then
+    DOCKER_PAT="$s"
+    DETECTED_PAT_SRC="$src"
+  fi
+}
 
 while [ "$#" -gt 0 ]; do
   case "$1" in
@@ -77,22 +126,28 @@ if [ -z "$CRON_EXPR" ]; then
   CRON_EXPR="$((10#${BASH_REMATCH[2]})) $((10#${BASH_REMATCH[1]})) * * *"
 fi
 
+detect_docker_creds
+
 if [ "$DRY_RUN" != 1 ]; then
   command -v sbx >/dev/null 2>&1 || die "sbx CLI not found (install from https://docs.docker.com/sandboxes-cli/install/)"
+  if [ -n "${DOCKER_USERNAME:-}" ] && [ -n "${DOCKER_PAT:-}" ] && [ -n "$DETECTED_PAT_SRC" ]; then
+    echo "Using Docker credentials for ${DOCKER_USERNAME} from ${DETECTED_PAT_SRC}."
+  fi
   if [ -z "${DOCKER_USERNAME:-}" ] || [ -z "${DOCKER_PAT:-}" ]; then
     if [ -r /dev/tty ] && [ -w /dev/tty ]; then
       echo
       echo "Setting up nightly root-VM rotation schedule ('$SCHEDULE_NAME' at $ROTATE_TIME $TIMEZONE)."
+      [ -n "$DETECTED_USER_SRC" ] && echo "Detected Docker username '${DOCKER_USERNAME}' (no long-lived PAT found in ${DETECTED_USER_SRC}; create one at https://app.docker.com/settings/personal-access-tokens)."
       [ "$OPTIONAL" = 1 ] && echo "Press Enter with an empty token to skip for now."
       if [ -z "${DOCKER_USERNAME:-}" ]; then
         read -r -p "Docker username: " DOCKER_USERNAME </dev/tty
       fi
       if [ -n "${DOCKER_USERNAME:-}" ] && [ -z "${DOCKER_PAT:-}" ]; then
-        read -r -s -p "Docker Personal Access Token (PAT): " DOCKER_PAT </dev/tty
+        read -r -s -p "Docker Personal Access Token (dckr_pat_...): " DOCKER_PAT </dev/tty
         echo >/dev/tty
       fi
     elif [ "$OPTIONAL" = 1 ]; then
-      echo "Skipping rotator schedule (no TTY and DOCKER_USERNAME/DOCKER_PAT not set)."
+      echo "Skipping rotator schedule (no TTY and no long-lived PAT found in Docker credential store)."
       echo "Set it up anytime with: curl -fsSL https://raw.githubusercontent.com/mcavage/hermes-signal/main/scripts/setup-rotator.sh | bash"
       exit 0
     else
@@ -114,11 +169,19 @@ envfile="$(mktemp /tmp/hermes-rotate-env.XXXXXX)"
 trap 'rm -f "$envfile"' EXIT
 {
   printf 'DOCKER_USERNAME=%s\n' "${DOCKER_USERNAME:-<your-docker-username>}"
-  printf 'DOCKER_PAT=%s\n' "${DOCKER_PAT:-<your-docker-pat>}"
-  [ "$SANDBOX_NAME"   != "hermes-24x7" ]                && printf 'SANDBOX_NAME=%s\n' "$SANDBOX_NAME"
-  [ "$SANDBOX_VOLUME" != "hermes-data" ]                && printf 'SANDBOX_VOLUME=%s\n' "$SANDBOX_VOLUME"
-  [ "$SANDBOX_TYPE"   != "included" ]                   && printf 'SANDBOX_TYPE=%s\n' "$SANDBOX_TYPE"
-  [ "$SANDBOX_TTL"    != "none" ]                       && printf 'SANDBOX_TTL=%s\n' "$SANDBOX_TTL"
+  if [ "$DRY_RUN" = 1 ]; then
+    if [ -n "${DOCKER_PAT:-}" ]; then
+      printf 'DOCKER_PAT=<redacted; detected from %s>\n' "${DETECTED_PAT_SRC:-env}"
+    else
+      printf 'DOCKER_PAT=<your-docker-pat>\n'
+    fi
+  else
+    printf 'DOCKER_PAT=%s\n' "${DOCKER_PAT}"
+  fi
+  [ "$SANDBOX_NAME"   != "hermes-signal" ]                  && printf 'SANDBOX_NAME=%s\n' "$SANDBOX_NAME"
+  [ "$SANDBOX_VOLUME" != "hermes-data" ]                  && printf 'SANDBOX_VOLUME=%s\n' "$SANDBOX_VOLUME"
+  [ "$SANDBOX_TYPE"   != "included" ]                     && printf 'SANDBOX_TYPE=%s\n' "$SANDBOX_TYPE"
+  [ "$SANDBOX_TTL"    != "none" ]                         && printf 'SANDBOX_TTL=%s\n' "$SANDBOX_TTL"
   [ "$SANDBOX_KIT"    != "mcavage/hermes-signal:latest" ] && printf 'SANDBOX_KIT=%s\n' "$SANDBOX_KIT"
   if [ "${#KIT_ARGS[@]}" -gt 0 ]; then
     printf 'SANDBOX_KIT_ARGS=%s\n' "${KIT_ARGS[*]}"

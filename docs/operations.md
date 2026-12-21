@@ -17,9 +17,9 @@ What the volume stores:
 Cloud volumes snapshot **on sandbox exit**, so always stop cleanly before removing a sandbox:
 
 ```bash
-sbx --cloud exec hermes-24x7 hermes-signal save
-sbx --cloud stop hermes-24x7     # wait until status is stopped
-sbx --cloud rm --force hermes-24x7
+sbx --cloud exec hermes-signal hermes-signal save
+sbx --cloud stop hermes-signal     # wait until status is stopped
+sbx --cloud rm --force hermes-signal
 ```
 
 ## Kit arguments

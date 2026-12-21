@@ -7,7 +7,7 @@
 #   curl -fsSL https://raw.githubusercontent.com/mcavage/hermes-signal/main/scripts/setup-cloud.sh | bash -s -- [options]
 #
 # Options (all have sensible defaults):
-#   --name NAME           Sandbox name (default: hermes-24x7)
+#   --name NAME           Sandbox name (default: hermes-signal)
 #   --volume VOL          Persistent cloud volume name, or "none" (default: hermes-data)
 #   --type SHAPE          Cloud shape (default: included; or micro/small/medium/large/xl)
 #   --ttl TTL             Sandbox TTL (default: none)
@@ -23,7 +23,7 @@
 #   --dry-run             Print commands without executing
 set -euo pipefail
 
-SANDBOX_NAME="${SANDBOX_NAME:-hermes-24x7}"
+SANDBOX_NAME="${SANDBOX_NAME:-hermes-signal}"
 SANDBOX_VOLUME="${SANDBOX_VOLUME:-hermes-data}"
 SANDBOX_TYPE="${SANDBOX_TYPE:-included}"
 SANDBOX_TTL="${SANDBOX_TTL:-none}"

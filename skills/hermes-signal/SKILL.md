@@ -14,7 +14,7 @@ Deploy and operate [`mcavage/hermes-signal`](https://github.com/mcavage/hermes-s
 
 ## 1. Install / Deploy a 24/7 Cloud Sandbox
 
-Use `scripts/setup-cloud.sh` (from a local checkout or via `curl` from `mcavage/hermes-signal`). By default it creates the `hermes-data` persistent cloud volume, launches `hermes-24x7` (`type=included`, `ttl=none`, `browser=true`, `signalMode=note-to-self`, `autoUpdateTime=00:30`, `autoUpdateTz=America/Los_Angeles`), and configures the nightly root-VM rotator schedule 30 minutes later (`01:00 PT`). Pass `--no-rotator` to skip the rotator schedule.
+Use `scripts/setup-cloud.sh` (from a local checkout or via `curl` from `mcavage/hermes-signal`). By default it creates the `hermes-data` persistent cloud volume, launches `hermes-signal` (`type=included`, `ttl=none`, `browser=true`, `signalMode=note-to-self`, `autoUpdateTime=00:30`, `autoUpdateTz=America/Los_Angeles`), and configures the nightly root-VM rotator schedule 30 minutes later (`01:00 PT`). Pass `--no-rotator` to skip the rotator schedule.
 
 ```bash
 # Default 24/7 cloud deployment + nightly root-VM rotator
@@ -22,7 +22,7 @@ curl -fsSL https://raw.githubusercontent.com/mcavage/hermes-signal/main/scripts/
 
 # Example with overrides (leaner without browser, custom update time, external skills repo)
 curl -fsSL https://raw.githubusercontent.com/mcavage/hermes-signal/main/scripts/setup-cloud.sh | bash -s -- \
-  --name hermes-24x7 \
+  --name hermes-signal \
   --no-browser \
   --update-time 02:00 \
   --update-tz America/New_York \
@@ -46,21 +46,21 @@ Container images (`hs-hermes`, `hs-signal`, `hs-browser`) already auto-upgrade i
 curl -fsSL https://raw.githubusercontent.com/mcavage/hermes-signal/main/scripts/setup-rotator.sh | bash
 ```
 
-- Test the schedule immediately: `sbx --cloud schedule run rotate-hermes-24x7`
-- Check run history: `sbx --cloud schedule runs rotate-hermes-24x7`
+- Test the schedule immediately: `sbx --cloud schedule run rotate-hermes-signal`
+- Check run history: `sbx --cloud schedule runs rotate-hermes-signal`
 
 ## 3. Link Signal & Verify Health
 
 Linking Signal requires the user to scan a QR code from their phone (Signal → Settings → Linked devices → Link new device), so give the user the exact interactive command to run:
 
 ```bash
-sbx --cloud exec -it hermes-24x7 hermes-signal link +15551234567
+sbx --cloud exec -it hermes-signal hermes-signal link +15551234567
 ```
 
 After linking, verify everything end-to-end:
 
 ```bash
-sbx --cloud exec hermes-24x7 hermes-signal doctor
+sbx --cloud exec hermes-signal hermes-signal doctor
 ```
 
 - In the default `note-to-self` mode, `hs-signal` drops all non-Note-to-Self chats/contacts/groups before Hermes ever sees them, and `SIGNAL_ALLOWED_USERS` defaults to the linked number.
@@ -68,13 +68,13 @@ sbx --cloud exec hermes-24x7 hermes-signal doctor
 
 ## 4. Day-2 Operations
 
-| Task | Command (replace `hermes-24x7` with sandbox name) |
+| Task | Command (replace `hermes-signal` with sandbox name) |
 |---|---|
-| Health & lockdown check | `sbx --cloud exec hermes-24x7 hermes-signal doctor` |
-| Status & pending root-VM notice | `sbx --cloud exec hermes-24x7 hermes-signal status` |
-| Check/apply container image updates now | `sbx --cloud exec hermes-24x7 hermes-signal update` |
-| Force-pull & recreate containers | `sbx --cloud exec hermes-24x7 hermes-signal upgrade` |
-| Flush Hermes state to cloud volume | `sbx --cloud exec hermes-24x7 hermes-signal save` |
-| Portable backup (Hermes state + Signal keys) | `sbx --cloud exec hermes-24x7 hermes-signal backup /tmp/backup.tar.gz && sbx --cloud cp hermes-24x7:/tmp/backup.tar.gz ./backup.tar.gz` |
-| Logs | `sbx --cloud exec hermes-24x7 hermes-signal logs [gateway\|signal\|browser\|autoupdate\|bootstrap]` |
-| Safe manual recreate (preserves cloud volume) | `sbx --cloud exec hermes-24x7 hermes-signal save && sbx --cloud stop hermes-24x7` (wait until stopped) `&& sbx --cloud rm --force hermes-24x7` then re-run `setup-cloud.sh` |
+| Health & lockdown check | `sbx --cloud exec hermes-signal hermes-signal doctor` |
+| Status & pending root-VM notice | `sbx --cloud exec hermes-signal hermes-signal status` |
+| Check/apply container image updates now | `sbx --cloud exec hermes-signal hermes-signal update` |
+| Force-pull & recreate containers | `sbx --cloud exec hermes-signal hermes-signal upgrade` |
+| Flush Hermes state to cloud volume | `sbx --cloud exec hermes-signal hermes-signal save` |
+| Portable backup (Hermes state + Signal keys) | `sbx --cloud exec hermes-signal hermes-signal backup /tmp/backup.tar.gz && sbx --cloud cp hermes-signal:/tmp/backup.tar.gz ./backup.tar.gz` |
+| Logs | `sbx --cloud exec hermes-signal hermes-signal logs [gateway\|signal\|browser\|autoupdate\|bootstrap]` |
+| Safe manual recreate (preserves cloud volume) | `sbx --cloud exec hermes-signal hermes-signal save && sbx --cloud stop hermes-signal` (wait until stopped) `&& sbx --cloud rm --force hermes-signal` then re-run `setup-cloud.sh` |

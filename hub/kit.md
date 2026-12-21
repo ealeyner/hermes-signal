@@ -27,7 +27,7 @@ Cloud sandbox: `sbx --cloud run mcavage/hermes-signal:latest`. Web console: **Ne
 
 ```bash
 sbx --cloud volume create hermes-data
-sbx --cloud run --type included --ttl none --name hermes-24x7 \
+sbx --cloud run --type included --ttl none --name hermes-signal \
   -v hermes-data:/var/lib/hermes-signal \
   mcavage/hermes-signal:latest
 ```

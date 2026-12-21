@@ -20,7 +20,7 @@
 #      volume, shape, TTL, and kit args on the newest kit.
 #
 # Configuration via environment variables (all optional except DOCKER_* in CI):
-#   SANDBOX_NAME      Name of the cloud sandbox to rotate (default: hermes-24x7)
+#   SANDBOX_NAME      Name of the cloud sandbox to rotate (default: hermes-signal)
 #   SANDBOX_VOLUME    Cloud volume mounted at /var/lib/hermes-signal (default: hermes-data; set "none" for no volume)
 #   SANDBOX_KIT       Kit reference to launch (default: mcavage/hermes-signal:latest)
 #   SANDBOX_TYPE      Cloud shape (default: included; or micro/small/medium/large/xl)
@@ -32,7 +32,7 @@
 #   FORCE_ROTATE      Set to 1 to rotate even if the root image digest is unchanged
 set -euo pipefail
 
-SANDBOX_NAME="${SANDBOX_NAME:-hermes-24x7}"
+SANDBOX_NAME="${SANDBOX_NAME:-hermes-signal}"
 SANDBOX_VOLUME="${SANDBOX_VOLUME:-hermes-data}"
 SANDBOX_KIT="${SANDBOX_KIT:-mcavage/hermes-signal:latest}"
 SANDBOX_TYPE="${SANDBOX_TYPE:-included}"
