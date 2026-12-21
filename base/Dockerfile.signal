@@ -57,12 +57,13 @@ PY
 FROM ${JAVA_IMAGE}
 USER root
 RUN apt-get update \
- && apt-get install -y --no-install-recommends bash curl ca-certificates \
+ && apt-get install -y --no-install-recommends bash curl ca-certificates python3 \
  && rm -rf /var/lib/apt/lists/* \
  && echo 'signal:x:1001:1001::/tmp:/bin/bash' >> /etc/passwd \
  && echo 'signal:x:1001:' >> /etc/group
 COPY --from=sigcli /opt/signal-cli /opt/signal-cli
-COPY --chmod=0755 bin/signal-container-entry bin/signal-container-account bin/signal-cli-run /opt/hermes-signal/bin/
+COPY --chmod=0755 bin/signal-container-entry bin/signal-container-account bin/signal-cli-run bin/signal-proxy /opt/hermes-signal/bin/
+COPY etc/signal-logback.xml /etc/hermes-signal/signal-logback.xml
 # libsignal unpacks its JNI library into java.io.tmpdir and loads it: /tmp must be world-writable.
 RUN chmod 1777 /tmp && /opt/signal-cli/bin/signal-cli --version && rm -rf /tmp/* /tmp/.[!.]*
 ENV PATH=/opt/hermes-signal/bin:$PATH \

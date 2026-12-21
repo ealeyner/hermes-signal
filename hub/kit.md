@@ -32,7 +32,7 @@ sbx --cloud run --type included --ttl none --name hermes-24x7 \
   mcavage/hermes-signal:latest
 ```
 
-`--type included` uses the 2 GB cloud sandbox included with your sbx+ plan and `--ttl none` removes the deadline (your account has to allow that). Mounting one cloud volume at `/var/lib/hermes-signal` persists both `~/.hermes` and the Signal keys across sandbox recreates while still isolating them into separate container bind mounts (always `sbx --cloud stop` before deleting so the volume snapshots cleanly; `hermes-signal backup` / `restore` also creates a portable ~10–15 MB archive of state + Signal keys). `sbx` warns about kit storage; that's expected.
+`--type included` uses the 2 GB cloud sandbox included with your sbx+ plan and `--ttl none` removes the deadline (your account has to allow that). Mounting one cloud volume at `/var/lib/hermes-signal` persists your Signal keys directly and auto-saves/restores Hermes's compact user state (~3.5 MB, keeping the 3.6+ GB runtime on the sandbox disk) while keeping Signal keys isolated from `hs-hermes` (always `sbx --cloud stop` before deleting so the volume snapshots cleanly; `hermes-signal backup` / `restore` also creates a portable archive). `sbx` warns about kit storage; that's expected.
 
 ### Link Signal (once, inside the sandbox)
 
@@ -64,6 +64,7 @@ Pass with `--kit-arg hermes-signal.<name>=<value>`.
 | `autoUpdate` | `true` | Run `hermes update --yes` daily at 01:00 Pacific, suspending services during the update (`false` to opt out) |
 | `channel` | `stable` | Hermes release channel for the first install (`main` runs the upstream installer) |
 | `browser` | `true` | Include Hermes's Chromium (`false` runs the upstream installer without it) |
+| `signalMode` | `note-to-self` | `note-to-self` drops all non-Note-to-Self messages/contacts/groups inside `hs-signal`; use `all` for a dedicated bot number |
 | `skillsRepo` / `skillsRef` | empty | An [agentskills.io](https://agentskills.io) repo mounted into Hermes, fast-forwarded on each start if clean |
 
 ## Isolation

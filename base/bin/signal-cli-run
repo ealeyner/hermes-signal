@@ -14,6 +14,9 @@ export MALLOC_ARENA_MAX="${MALLOC_ARENA_MAX:-2}"
 if [[ "${SIGNAL_CLI_OPTS:-} ${JAVA_TOOL_OPTIONS:-}" != *-Xmx* ]]; then
   export SIGNAL_CLI_OPTS="${SIGNAL_CLI_OPTS:+$SIGNAL_CLI_OPTS }-Xms16m -Xmx128m -XX:+UseSerialGC -XX:TieredStopAtLevel=1 -XX:ReservedCodeCacheSize=32m -XX:MaxHeapFreeRatio=20 -XX:MinHeapFreeRatio=10 -Xss256k"
 fi
+if [ -f /etc/hermes-signal/signal-logback.xml ] && [[ "${SIGNAL_CLI_OPTS:-} ${JAVA_TOOL_OPTIONS:-}" != *logback.configurationFile* ]]; then
+  export SIGNAL_CLI_OPTS="${SIGNAL_CLI_OPTS:+$SIGNAL_CLI_OPTS }-Dlogback.configurationFile=/etc/hermes-signal/signal-logback.xml"
+fi
 
 # signal-cli (Java) ignores the proxy environment variables, so derive the JVM
 # proxy settings from HTTPS_PROXY when JAVA_TOOL_OPTIONS doesn't carry them.

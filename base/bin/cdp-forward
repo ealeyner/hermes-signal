@@ -152,7 +152,7 @@ async def _ensure_chrome_and_connect(*, _retried: bool = False):
             _running_bin = latest
             _last_activity = time.monotonic()
 
-            deadline = time.monotonic() + 25.0
+            deadline = time.monotonic() + 45.0
             last_err = None
             while time.monotonic() < deadline:
                 if _proc.returncode is not None:
@@ -164,7 +164,7 @@ async def _ensure_chrome_and_connect(*, _retried: bool = False):
                 except OSError as exc:
                     last_err = exc
                     await asyncio.sleep(0.1)
-            await _kill_chrome("chromium did not open DevTools within 25s")
+            await _kill_chrome("chromium did not open DevTools within 45s")
             raise ConnectionRefusedError(f"DevTools timeout: {last_err}")
 
     # Chromium is already running; connect without holding the launch lock.

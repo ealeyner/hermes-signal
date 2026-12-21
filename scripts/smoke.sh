@@ -34,6 +34,7 @@ out="$(docker run --rm "${RO[@]}" --tmpfs /data/signal-cli:rw,uid=1001,gid=1001,
 need "signal entrypoint parks until an account is linked" grep -q 'no account linked yet' <<<"$out"
 out="$(docker run --rm "${RO[@]}" --tmpfs /data/signal-cli:rw,uid=1001,gid=1001,mode=0700 --entrypoint bash "$signal" -c 'mkdir -p /data/signal-cli/data; echo "{\"accounts\":[{\"path\":\"x\",\"number\":\"+15551234567\"}]}" > /data/signal-cli/data/accounts.json; signal-container-account')"
 need "signal account lookup parses accounts.json" test "$out" = "+15551234567"
+need "signal-proxy is valid Python" docker run --rm --entrypoint python3 "$signal" -c "import ast; ast.parse(open('/opt/hermes-signal/bin/signal-proxy').read())"
 
 echo "== workload image: first create seeds the volume"
 out="$(docker run --rm --entrypoint bash "$workload" -c 'hermes-bootstrap 2>&1')"; echo "$out"

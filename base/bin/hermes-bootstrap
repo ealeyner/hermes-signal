@@ -43,6 +43,30 @@ fi
 
 channel="${HERMES_KIT_CHANNEL:-stable}"
 
+restore_persisted_state() {
+  # If a cloud volume mounted at /var/lib/hermes-signal carries a saved Hermes
+  # user-state archive (skills, memories, cron, scripts, config.yaml, .env, DBs),
+  # unpack it on top of the freshly seeded runtime and mark the volume dirty.
+  [ "$HS_ROLE" = sandbox ] || return 0
+  [ -r "$HS_PERSIST_STATE" ] || return 0
+  if ! tar -tzf "$HS_PERSIST_STATE" >/dev/null 2>&1; then
+    echo "warning: ignoring unreadable persisted state $HS_PERSIST_STATE" >&2
+    return 0
+  fi
+  if tar -tzf "$HS_PERSIST_STATE" | grep -qE '(^/|(^|/)\.\.(/|$))'; then
+    echo "warning: ignoring persisted state with unsafe paths: $HS_PERSIST_STATE" >&2
+    return 0
+  fi
+  echo "Restoring persisted Hermes state from $HS_PERSIST_STATE ..."
+  rm -f "$HERMES_HOME"/state.db-wal "$HERMES_HOME"/state.db-shm \
+        "$HERMES_HOME"/kanban.db-wal "$HERMES_HOME"/kanban.db-shm \
+        "$HERMES_HOME"/projects.db-wal "$HERMES_HOME"/projects.db-shm
+  tar -xzf "$HS_PERSIST_STATE" -C "$HERMES_HOME" --no-same-owner >>"$log" 2>&1 \
+    || { echo "warning: failed to restore $HS_PERSIST_STATE (see $log)" >&2; return 0; }
+  sudo -n install -d -m 0755 "$(dirname "$HS_DIRTY_MARKER")" && sudo -n install -m 0644 /dev/null "$HS_DIRTY_MARKER"
+  echo "Restored persisted Hermes state."
+}
+
 # Fast path: the image carries the stable release CI last tested (see the
 # Dockerfile). Copy it into the volume instead of installing. It was built with
 # the browser, so other choices fall through to the real installer. cp -n never
@@ -54,6 +78,7 @@ if [ -x "$seed/hermes-agent/.hermes/bin/hermes" ] && [ "$channel" = stable ] \
   if { echo "=== hermes-bootstrap seed $(date -u +%FT%TZ)"; cp -a -n "$seed/." "$HERMES_HOME/"; } >>"$log" 2>&1 \
      && hermes_installed && "$HERMES_REAL_BIN" --version >/dev/null 2>&1; then
     echo "Seeded: $("$HERMES_REAL_BIN" --version 2>/dev/null | head -n1)"
+    restore_persisted_state
     exit 0
   fi
   echo "warning: seeding failed (see $log); running the upstream installer instead" >&2
@@ -98,4 +123,5 @@ fi
 if grep -q "web UI build failed" "$log"; then
   echo "note: Hermes's optional web UI failed to build (usually low memory). Re-run later with 'hermes update' on a larger sandbox." >&2
 fi
+restore_persisted_state
 echo "Installed: $("$HERMES_REAL_BIN" --version 2>/dev/null | head -n1)"

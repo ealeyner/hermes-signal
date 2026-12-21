@@ -29,7 +29,7 @@ sbx run --name hermes mcavage/hermes-signal:latest
 
 Add your skills with `--kit-arg hermes-signal.skillsRepo=https://github.com/<you>/skills`. The first start pulls the container image into the sandbox's Docker engine, so give it a few minutes before the first `hermes` attach.
 
-In cloud sandboxes `~/.hermes` and the Signal data live on the sandbox's own disk by default (the `kit storage … is not provisioned for cloud sandboxes` warning is expected): they survive stop and resume, and go when the sandbox is deleted. Cloud sandboxes allow one managed volume (`-v`); mount it at `/var/lib/hermes-signal` so both `~/.hermes` and the Signal keys persist across sandbox recreates while still staying isolated into separate container bind mounts:
+In cloud sandboxes `~/.hermes` and the Signal data live on the sandbox's own disk by default (the `kit storage … is not provisioned for cloud sandboxes` warning is expected): they survive stop and resume, and go when the sandbox is deleted. Cloud sandboxes allow one 89 MB managed volume (`-v`); mount it at `/var/lib/hermes-signal` so Signal keys live on it directly and Hermes's compact user state (~3.5 MB: skills, memories, cron, scripts, config, `.env`, DBs) auto-saves to it every 30 min and auto-restores on recreate — while the 3.6+ GB runtime stays on the sandbox's 9.9 GB root disk:
 
 ```bash
 sbx --cloud volume create hermes-data
@@ -38,7 +38,7 @@ sbx --cloud run --type included --ttl none --name hermes-24x7 \
   mcavage/hermes-signal:latest
 ```
 
-Cloud volumes save a snapshot when the sandbox exits, so always run `sbx --cloud stop hermes-24x7` before removing and recreating it. You can also take a portable ~10–15 MB backup of Hermes state + Signal keys (excluding disposable caches) any time with `hermes-signal backup` and restore it into a new sandbox with `hermes-signal restore <archive.tar.gz>`.
+Cloud volumes save a snapshot when the sandbox exits, so always run `sbx --cloud stop hermes-24x7` before removing and recreating it (and `hermes-signal save` flushes state immediately if needed). You can also take a portable ~10–15 MB backup of Hermes state + Signal keys (excluding disposable caches) any time with `hermes-signal backup` and restore it into a new sandbox with `hermes-signal restore <archive.tar.gz>`.
 
 ## Link Signal
 
@@ -105,6 +105,7 @@ Pass with `--kit-arg hermes-signal.<name>=<value>`.
 | `autoUpdate` | `true` | run `hermes update --yes` daily at 01:00 Pacific, suspending services during the update |
 | `channel` | `stable` | Hermes release channel for the first install (`main` runs the upstream installer instead of the baked-in seed) |
 | `browser` | `true` | include Hermes's Chromium (`false` runs the upstream installer without it) |
+| `signalMode` | `note-to-self` | `note-to-self` filters `hs-signal` so Hermes only ever sees/sends Note-to-Self messages and cannot read other chats, contacts, or groups; set `all` for a dedicated bot number |
 | `skillsRepo`, `skillsRef` | empty | an [agentskills.io](https://agentskills.io) repo mounted into Hermes and fast-forwarded on each start if clean |
 
 ## Day 2

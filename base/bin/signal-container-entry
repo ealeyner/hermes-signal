@@ -1,11 +1,16 @@
 #!/bin/bash
-# PID 1 child of the signal container : keeps signal-cli's
-# HTTP daemon running for the linked account, and waits quietly until there is one.
+# PID 1 child of the signal container: keeps signal-cli's HTTP daemon on
+# loopback (127.0.0.1:8081) behind signal-proxy on 0.0.0.0:8080.
 # Runs as uid 1001; /data/signal-cli (the only writable data) is its own mount.
 set -uo pipefail
 export HS_SIGNAL_DATA="${HS_SIGNAL_DATA:-/data/signal-cli}"
+export HS_SIGNAL_MODE="${HS_SIGNAL_MODE:-note-to-self}"
 child=
-trap '[ -n "$child" ] && kill -TERM "$child" 2>/dev/null; wait "$child" 2>/dev/null; exit 0' TERM INT
+proxy=
+trap '[ -n "$child" ] && kill -TERM "$child" 2>/dev/null; [ -n "$proxy" ] && kill -TERM "$proxy" 2>/dev/null; wait "$child" "$proxy" 2>/dev/null; exit 0' TERM INT
+
+python3 -I /opt/hermes-signal/bin/signal-proxy 0.0.0.0 8080 127.0.0.1 8081 &
+proxy=$!
 
 while :; do
   acct="$(/opt/hermes-signal/bin/signal-container-account)"
@@ -14,12 +19,14 @@ while :; do
     sleep 10 & wait $!
     continue
   fi
-  echo "signal: starting daemon for the account ending ${acct: -4} on 0.0.0.0:8080 (container network only)"
-  /opt/hermes-signal/bin/signal-cli-run -a "$acct" daemon \
-    --http 0.0.0.0:8080 \
+  echo "signal: starting daemon (mode=$HS_SIGNAL_MODE) on 127.0.0.1:8081 behind signal-proxy :8080"
+  /opt/hermes-signal/bin/signal-cli-run --scrub-log -a "$acct" daemon \
+    --http 127.0.0.1:8081 \
     --receive-mode on-start \
     --no-receive-stdout \
-    --ignore-stories &
+    --ignore-stories \
+    --ignore-avatars \
+    --ignore-stickers &
   child=$!
   wait "$child"; rc=$?
   child=

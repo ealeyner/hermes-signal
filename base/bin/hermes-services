@@ -21,6 +21,7 @@ case "${1:-status}" in
     if [ -f "$HS_AUTOUPDATE_PID" ]; then
       kill "$(cat "$HS_AUTOUPDATE_PID" 2>/dev/null)" 2>/dev/null || true
     fi
+    persist_vol_mounted && /opt/hermes-signal/bin/hermes-signal save --quiet 2>/dev/null || true
     exec /opt/hermes-signal/bin/hermes-containers down ;;
   status) exec /opt/hermes-signal/bin/hermes-containers status ;;
   *) echo "usage: hermes-services start|stop|status" >&2; exit 2 ;;

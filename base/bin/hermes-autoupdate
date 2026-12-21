@@ -152,6 +152,9 @@ run_update() {
   [ "$was_signal" = 1 ] && docker stop -t 15 "$HS_SIGNAL_CTR" >/dev/null 2>&1 || true
   [ "$was_gateway" = 1 ] && gwctl stop hermes-gateway >/dev/null 2>&1 || true
 
+  # Snapshot compact Hermes state onto the cloud volume while gateway is cleanly stopped.
+  persist_vol_mounted && /opt/hermes-signal/bin/hermes-signal save --quiet 2>/dev/null || true
+
   local mem_mb update_mb
   mem_mb="$(host_mem_mb)"
   update_mb=$(( mem_mb > 512 ? mem_mb - 256 : mem_mb ))
@@ -172,7 +175,7 @@ run_update() {
 
   resume_all
   if [ "${IS_DAEMON:-0}" = 1 ]; then
-    trap 'rm -f "$HS_AUTOUPDATE_PID"; exit 0' INT TERM EXIT
+    trap 'persist_vol_mounted && /opt/hermes-signal/bin/hermes-signal save --quiet 2>/dev/null || true; rm -f "$HS_AUTOUPDATE_PID"; exit 0' INT TERM EXIT
   else
     trap - INT TERM
   fi
@@ -218,7 +221,7 @@ if ! flock -n 7; then
 fi
 IS_DAEMON=1
 echo "$$" > "$HS_AUTOUPDATE_PID"
-trap 'rm -f "$HS_AUTOUPDATE_PID"; exit 0' INT TERM EXIT
+trap 'persist_vol_mounted && /opt/hermes-signal/bin/hermes-signal save --quiet 2>/dev/null || true; rm -f "$HS_AUTOUPDATE_PID"; exit 0' INT TERM EXIT
 
 # Schedule the upcoming 01:00 Pacific window (keep an existing valid future slot
 # so restarts don't lose a scheduled retry or manually-requested slot).
@@ -230,13 +233,19 @@ fi
 log "scheduler started (daily at $(printf '%02d:00' "$((10#${HOUR}))") $TZ_NAME; next: $(fmt_epoch "$(cat "$STATE_FILE")"))"
 
 retries=0
+last_save=0
 while :; do
   next="$(cat "$STATE_FILE" 2>/dev/null || echo 0)"
   [[ "$next" =~ ^[0-9]+$ ]] || next="$(next_window)"
   now="$(date +%s)"
+  # Periodically sync compact Hermes state (~3.5 MB) to the cloud volume so
+  # skills, cron, memories, scripts, and config survive recreates.
+  if persist_vol_mounted && [ $(( now - last_save )) -ge 1800 ] && [ -x "$HERMES_REAL_BIN" ]; then
+    /opt/hermes-signal/bin/hermes-signal save --quiet 2>/dev/null && last_save="$now" || true
+  fi
   if [ "$next" -gt "$now" ]; then
     rem=$(( next - now ))
-    [ "$rem" -gt 3600 ] && rem=3600
+    [ "$rem" -gt 1800 ] && rem=1800
     sleep "$rem" & wait $!
     continue
   fi

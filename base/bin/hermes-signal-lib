@@ -30,11 +30,16 @@ HS_DIRTY_MARKER=/var/lib/hermes-signal/containers-started
 HS_AUTOUPDATE_DIR=/var/lib/hermes-signal/autoupdate
 HS_AUTOUPDATE_PID=/tmp/hermes-autoupdate.pid
 HS_AUTOUPDATE_LOCK=/tmp/hermes-autoupdate.lock
+# Compact Hermes user-state archive stored on the 89 MB cloud volume when
+# mounted at /var/lib/hermes-signal (excludes the 3.6+ GB seed/caches).
+HS_PERSIST_DIR=/var/lib/hermes-signal
+HS_PERSIST_STATE=/var/lib/hermes-signal/hermes-state.tar.gz
 # Stable path inside the volume, written by Hermes's installer and kept by
 # `hermes update`. ~/.local/bin/hermes is a two-line wrapper around it.
 HERMES_REAL_BIN="$HERMES_HOME/hermes-agent/.hermes/bin/hermes"
 
 host_mem_mb() { awk '/^MemTotal:/ { printf "%d\n", $2 / 1024; exit }' /proc/meminfo 2>/dev/null || echo 4096; }
+persist_vol_mounted() { awk -v p="$HS_PERSIST_DIR" '$5 == p {f=1} END {exit !f}' /proc/self/mountinfo 2>/dev/null; }
 
 # Value of KEY from the process env, falling back to $HERMES_HOME/.env.
 env_get() {

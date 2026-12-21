@@ -1,0 +1,19 @@
+<configuration>
+  <!-- Silence routine WARN/INFO chatter (ProfileHelper 404s for unrelated contacts,
+       reconnect notices, startup banners) so hs-signal logs only real errors. -->
+  <appender name="STDERR" class="ch.qos.logback.core.ConsoleAppender">
+    <target>System.err</target>
+    <encoder>
+      <pattern>%-5level %logger{20} - %msg%n</pattern>
+    </encoder>
+  </appender>
+
+  <logger name="org.asamk.signal.manager.helper.ProfileHelper" level="OFF"/>
+  <logger name="org.asamk.signal.manager.helper.ReceiveHelper" level="ERROR"/>
+  <logger name="org.asamk.signal.http.HttpServerHandler" level="ERROR"/>
+  <logger name="org.asamk.signal.commands.DaemonCommand" level="ERROR"/>
+
+  <root level="ERROR">
+    <appender-ref ref="STDERR"/>
+  </root>
+</configuration>

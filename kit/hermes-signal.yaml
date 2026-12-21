@@ -51,6 +51,11 @@ args:
     enum: ["true", "false"]
     description: Install Hermes's Chromium for browser tools (false skips the baked-in Hermes seed and runs the upstream installer)
     env: HERMES_KIT_BROWSER
+  signalMode:
+    default: note-to-self
+    enum: [note-to-self, all]
+    description: Signal visibility inside hs-signal (note-to-self drops all other chats/contacts/groups before Hermes ever sees them; all forwards every chat for a dedicated bot number)
+    env: HERMES_KIT_SIGNAL_MODE
   skillsRepo:
     default: ""
     pattern: '^(https://[A-Za-z0-9./_-]+)?$'
@@ -163,16 +168,14 @@ capabilities:
     config:
       install:
         # A fresh volume mounts root-owned and hides the image's directory.
-        # If a single cloud volume is attached at /var/lib/hermes-signal, host
-        # both ~/.hermes and signal-cli on it while keeping them separate binds
-        # (so hs-hermes still cannot see signal-cli).
+        # If an 89 MB cloud volume is attached at /var/lib/hermes-signal, ensure
+        # permissions so signal-cli (1001) and hermes-state.tar.gz (1000) work
+        # while the 3.6+ GB runtime stays on the sandbox's 9.9 GB root disk.
         - command: |
             set -eu
-            if awk '$5 == "/var/lib/hermes-signal" {f=1} END {exit !f}' /proc/self/mountinfo 2>/dev/null; then
-              install -d -o 1000 -g 1000 -m 0700 /var/lib/hermes-signal/hermes
-              install -d -o 1001 -g 1001 -m 0700 /var/lib/hermes-signal/signal-cli
-              awk '$5 == "/home/agent/.hermes" {f=1} END {exit !f}' /proc/self/mountinfo 2>/dev/null \
-                || mount --bind /var/lib/hermes-signal/hermes /home/agent/.hermes
+            if [ -d /var/lib/hermes-signal ]; then
+              chmod 0755 /var/lib/hermes-signal
+              [ -f /var/lib/hermes-signal/hermes-state.tar.gz ] && chown 1000:1000 /var/lib/hermes-signal/hermes-state.tar.gz && chmod 0600 /var/lib/hermes-signal/hermes-state.tar.gz || true
             fi
             chown 1000:1000 /home/agent/.hermes
             chmod 0700 /home/agent/.hermes
@@ -193,18 +196,6 @@ capabilities:
           env: [HOME, HERMES_HOME, HERMES_KIT_CHANNEL, HERMES_KIT_BROWSER, SSL_CERT_FILE, REQUESTS_CA_BUNDLE, HTTPS_PROXY, HTTP_PROXY, NO_PROXY, https_proxy, http_proxy, no_proxy]
           description: Install Hermes into ~/.hermes (first create only)
       startup:
-        # Re-establish the ~/.hermes bind mount after reboot when a cloud volume
-        # is attached at /var/lib/hermes-signal.
-        - command: |
-            set -eu
-            if awk '$5 == "/var/lib/hermes-signal" {f=1} END {exit !f}' /proc/self/mountinfo 2>/dev/null; then
-              install -d -o 1000 -g 1000 -m 0700 /var/lib/hermes-signal/hermes
-              install -d -o 1001 -g 1001 -m 0700 /var/lib/hermes-signal/signal-cli
-              awk '$5 == "/home/agent/.hermes" {f=1} END {exit !f}' /proc/self/mountinfo 2>/dev/null \
-                || mount --bind /var/lib/hermes-signal/hermes /home/agent/.hermes
-            fi
-          user: "0"
-          description: Bind-mount ~/.hermes onto the cloud volume if present
         # Starts the three containers in the background (the first start pulls
         # an image, which can outlast a cloud sandbox's startup deadline) and
         # returns; the `hermes` launcher waits for them. Idempotent.
@@ -212,7 +203,7 @@ capabilities:
           user: "1000"
           # Proxy vars are listed explicitly: hook env is deny-by-default and the
           # containers get their egress settings from here.
-          env: [HOME, HERMES_HOME, HERMES_KIT_AUTOUPDATE, HERMES_KIT_SKILLS_REPO, HERMES_KIT_SKILLS_REF, WORKSPACE_DIR, NODE_USE_ENV_PROXY, SSL_CERT_FILE, REQUESTS_CA_BUNDLE, HTTPS_PROXY, HTTP_PROXY, NO_PROXY, https_proxy, http_proxy, no_proxy, JAVA_TOOL_OPTIONS]
+          env: [HOME, HERMES_HOME, HERMES_KIT_AUTOUPDATE, HERMES_KIT_SIGNAL_MODE, HERMES_KIT_SKILLS_REPO, HERMES_KIT_SKILLS_REF, WORKSPACE_DIR, NODE_USE_ENV_PROXY, SSL_CERT_FILE, REQUESTS_CA_BUNDLE, HTTPS_PROXY, HTTP_PROXY, NO_PROXY, https_proxy, http_proxy, no_proxy, JAVA_TOOL_OPTIONS]
           description: Start the signal, browser and Hermes containers
 
   - type: com.docker.sandbox/agent-context@1
