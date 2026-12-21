@@ -1,81 +1,80 @@
+![Hermes Agent](https://raw.githubusercontent.com/NousResearch/hermes-agent/main/assets/banner.png)
+
 # hermes-signal
 
+[![Docker Sandboxes kit v3](https://img.shields.io/badge/Docker_Sandboxes-sbx%2B_ready-2496ED?style=flat-square&logo=docker&logoColor=white)](https://docs.docker.com/ai/sandboxes/)
 [![Docker Hardened Images](https://img.shields.io/badge/Docker_Hardened_Images-free_%26_open_source-2496ED?style=flat-square&logo=docker&logoColor=white)](https://www.docker.com/products/hardened-images/)
 [![publish](https://github.com/mcavage/hermes-signal/actions/workflows/publish.yml/badge.svg)](https://github.com/mcavage/hermes-signal/actions/workflows/publish.yml)
 [![License: MIT](https://img.shields.io/badge/License-MIT-green?style=flat-square)](LICENSE)
 
-**Your own 24/7 [Hermes Agent](https://hermes-agent.nousresearch.com/) you can text on Signal — locked down, self-updating, and running in a Docker Sandbox in ~12 seconds.**
+**Run an always-on [Hermes Agent](https://hermes-agent.nousresearch.com/) you can text on Signal, in 60 seconds, on your sbx+ Included cloud sandbox.**
 
-Built on [Docker Sandboxes](https://docs.docker.com/ai/sandboxes/) and [Docker Hardened Images](https://www.docker.com/products/hardened-images/), with Docker AI Models out of the box so **zero personal API keys ever enter the sandbox**.
+No VPS to rent or babysit. No API keys sitting on disk waiting for a prompt injection. No leaving your laptop lid open so cron jobs don't die. One command boots a locked-down 24/7 Hermes + Signal + Chromium stack in ~12 seconds, links to your phone with a QR code, and patches itself against CVEs while you sleep.
 
----
+## The problem with DIY personal agents
 
-## Why `hermes-signal`?
+Running an agent like Hermes or OpenClaw 24/7 usually forces a bad trade. Either you stick it on a spare machine that goes to sleep, or you rent a cloud VM and spend your weekends wiring up `systemd`, updating Python, `signal-cli`, and Chromium by hand, and hoping a prompt-injected web page never reads your `.env` or your Signal database.
 
-- **Text your agent privately on Signal.** Link in 30 seconds with a QR code. By default (`note-to-self`), a filtering proxy inside the Signal container drops every other chat, contact, and group before Hermes ever sees it — or switch to `all` for a dedicated bot number.
-- **Boots in ~12 seconds and fits on a 2 GB Included cloud sandbox.** Thin workload image (~1 MB on top of `sbx/shell`), immutable DHI Python 3.14 Hermes container, on-demand Chromium that drops to ~10 MB idle, and ~70% free disk headroom.
-- **Real compartmentalization, not honor-system prompts.** Hermes, `signal-cli`, and Chromium run in separate read-only, non-root, capability-free containers firewalled to the sandbox proxy. Your Signal identity keys and Chromium never share a filesystem with the agent.
-- **Zero API keys in the sandbox.** Models come from Docker AI Models (`docker/inference`) via the host credential proxy. Telemetry is answered **off**.
-- **Self-updating against CVEs every night.** CI rebuilds and smoke-tests amd64 + arm64 daily against the latest Hermes release and DHI bases. Running sandboxes auto-upgrade their container images daily at `00:30 PT` — and an optional one-command schedule rotates the root VM automatically at `01:00 PT`.
+`hermes-signal` fixes that by running the whole stack as a [Docker Sandboxes](https://docs.docker.com/ai/sandboxes/) kit on **sbx+**:
 
----
+- **Fits on your 2 GB Included cloud sandbox.** Boots in ~12 seconds (not 5 minutes). With all three containers up, it uses ~286 MB of RAM and 2.9 GB of your 9.9 GB root disk. Chromium starts on demand and shuts down after 5 minutes idle (~10 MB idle). Don't need browser tools? Pass `--no-browser` and skip it altogether.
+- **Zero API keys inside the box.** Models come from Docker AI Models (`docker/inference`) through the host credential proxy. Even if an attacker takes over the agent's shell, there are no provider keys on disk to exfiltrate. Telemetry is answered **off**.
+- **Note-to-Self firewall by default.** Scan one QR code to link Signal. A filtering proxy inside the Signal container drops every other DM, group, contact, and sync event in memory before Hermes ever sees a byte. Only your Note-to-Self thread gets through (switch to `--signal-mode all` if you run a dedicated bot number).
+- **Real compartmentalization, proved live.** Hermes (DHI Python 3.14), `signal-cli` (DHI Java 25), and Chromium (DHI Debian 13) run in separate read-only, non-root, capability-free containers with zero shared secrets. Hermes's own code is immutable (`/opt/hermes-agent`), Signal identity keys are unreadable to the agent (uid `1001`), and host `iptables` drops direct internet so every packet goes through the sandbox egress proxy. `hermes-signal doctor` runs 26 live assertions from *inside* the containers to prove it.
+- **Patches itself every night.** GitHub Actions checks daily for new Hermes releases and security updates across `sbx/shell` and all three Docker Hardened Images bases, smoke-tests amd64 + arm64, and publishes only green builds. Your sandbox auto-upgrades its containers at `00:30 PT`, and a separate locked-down `shell` schedule rotates the root VM at `01:00 PT` whenever `sbx/shell` moves forward, preserving your Signal link, skills, memories, and cron on your persistent cloud volume.
 
-## Launch in 30 seconds
+## Get it running in 60 seconds
 
-### 24/7 on Docker Cloud Sandboxes (recommended)
+### 24/7 on sbx+ Cloud (recommended)
 
-Creates a persistent cloud volume (`hermes-data`) for your Signal link + Hermes memories/skills/cron, launches `hermes-signal` on the 2 GB Included shape, and sets up the locked-down nightly root-VM rotator schedule at `01:00 PT` (auto-detecting your Docker login/PAT from your Docker credential store; pass `--no-rotator` to skip):
+One command creates your persistent cloud volume (`hermes-data`), boots `hermes-signal` on the 2 GB Included shape (`--ttl none`), and wires up the nightly root-VM rotator schedule (auto-detecting your Docker login from your local Docker credential store; pass `--no-rotator` to skip):
 
 ```bash
 sbx login
 curl -fsSL https://raw.githubusercontent.com/mcavage/hermes-signal/main/scripts/setup-cloud.sh | bash
 ```
 
-Link Signal and verify all 26 lockdown checks:
+Link Signal (scan the QR in **Signal → Settings → Linked devices**) and run the 26-point lockdown check:
 
 ```bash
 sbx --cloud exec -it hermes-signal hermes-signal link +15551234567
 sbx --cloud exec hermes-signal hermes-signal doctor
 ```
 
-Because the rotator runs in a separate ephemeral `shell` sandbox with no LLM and no Signal access, Docker Cloud credentials never enter your Hermes sandbox. To add or update just the rotator later, run [`scripts/setup-rotator.sh`](scripts/setup-rotator.sh).
+Open Signal, text **Note to Self**, and your agent is live.
 
-### Run locally or in the Web Console
+### Or let your coding agent install it
 
-| Where | Command |
+This repo ships a standard [`agentskills.io`](https://agentskills.io) skill at [`skills/hermes-signal/SKILL.md`](skills/hermes-signal/SKILL.md). Point Claude Code, Codex, OpenCode, or Hermes at `github.com/mcavage/hermes-signal` and tell it to deploy, customize, or operate the stack for you.
+
+### Local, Web Console, or custom flags
+
+| Mode | Command |
 |---|---|
-| **Local** | `sbx run --name hermes mcavage/hermes-signal:latest` |
-| **Cloud (ephemeral)** | `sbx --cloud run mcavage/hermes-signal:latest` |
+| **Local sandbox** | `sbx run --name hermes-signal mcavage/hermes-signal:latest` |
+| **Ephemeral cloud test** | `sbx --cloud run mcavage/hermes-signal:latest` |
 | **Web Console** | **New → Add a public kit →** `mcavage/hermes-signal:latest` |
-| **Leaner (no browser)** | Add `--no-browser` to `setup-cloud.sh` (or `--kit-arg hermes-signal.browser=false`) |
+| **Skip Chromium (leaner)** | `curl -fsSL .../scripts/setup-cloud.sh \| bash -s -- --no-browser` |
+| **Add your skills repo** | `curl -fsSL .../scripts/setup-cloud.sh \| bash -s -- --skills-repo https://github.com/<you>/skills` |
+| **Custom update window** | `curl -fsSL .../scripts/setup-cloud.sh \| bash -s -- --update-time 02:00 --update-tz America/New_York` |
 
-### Let your coding agent install it
-
-This repo ships a standard [`agentskills.io`](https://agentskills.io) skill at [`skills/hermes-signal/SKILL.md`](skills/hermes-signal/SKILL.md). Point Claude Code, Codex, OpenCode, or Hermes at this repo and ask it to deploy, configure, or operate `hermes-signal`.
-
----
-
-## How it's isolated
+## What's actually running inside the sandbox
 
 ```
-sandbox microVM (admin plane: thin sbx/shell, owns docker.sock)
- ├── hs-hermes   DHI Python 3.14 · immutable Hermes · read-only · no root · no Docker
+sandbox microVM (thin sbx/shell admin plane: ~1.2 MB over base, owns docker.sock)
+ ├── hs-hermes   DHI Python 3.14 · immutable /opt/hermes-agent · read-only · no root · no Docker
  ├── hs-signal   DHI Java 25 · signal-cli + note-to-self proxy · owns Signal keys (uid 1001)
- └── hs-browser  DHI Debian 13 · on-demand Chromium · own sandbox ON · zero Hermes files (optional)
+ └── hs-browser  DHI Debian 13 · on-demand Chromium · own sandbox ON · zero Hermes files
 ```
 
-Every container has `--read-only`, `--cap-drop ALL`, `no-new-privileges`, memory/PID limits, and host firewall rules forcing all egress through the sandbox proxy.
+Be honest about boundaries: container isolation stops a prompt-injected agent from reading your Signal keys, modifying Hermes's binaries, hitting the internet directly, or touching Docker Cloud credentials (the rotator runs in a separate ephemeral `shell` sandbox). It does *not* stop a compromised agent from using the Note-to-Self API while running, editing its own `~/.hermes/config.yaml`, or reading cookies in the throwaway Chromium session (keep the browser logged out of sensitive accounts). See [`docs/security.md`](docs/security.md) for the full threat model.
 
----
+## Docs
 
-## Documentation
-
-- **[Architecture & Hardening](docs/architecture.md)** — container topology, DHI base breakdown, Docker Hub repos, daily CI & smoke tests, running your own publisher.
-- **[Operations & Configuration](docs/operations.md)** — kit arguments (`autoUpdateTime`, `browser`, `signalMode`, `skillsRepo`), cloud volumes, unattended root-VM rotation, Day-2 commands, backups, models & skills.
-- **[Security Model](docs/security.md)** — isolation boundaries, `note-to-self` proxy filtering, live `doctor` checks, and threat-model scope.
-- **[Agent Skill](skills/hermes-signal/SKILL.md)** — `agentskills.io` instructions for automated install and Day-2 operations.
-
----
+- **[Architecture & Hardening](docs/architecture.md)**: container topology, DHI bases, Docker Hub repos, daily CI smoke tests, running your own publisher.
+- **[Operations & Configuration](docs/operations.md)**: kit arguments (`autoUpdateTime`, `browser`, `signalMode`, `skillsRepo`), cloud volumes, unattended root-VM rotation, Day-2 commands, backups, models, and skills.
+- **[Security Model](docs/security.md)**: isolation boundaries, `note-to-self` proxy filtering, live `doctor` assertions, and what isn't covered.
+- **[Agent Skill](skills/hermes-signal/SKILL.md)**: `agentskills.io` instructions for automated install and Day-2 ops.
 
 ## License
 
