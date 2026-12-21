@@ -95,6 +95,10 @@ cmd_allow() {
 }
 
 cmd_status() {
+  if ! flock -n 9 9>/tmp/hermes-containers-up.lock 2>/dev/null; then
+    echo "note: containers are currently starting/pulling images in the background (log: /tmp/hermes-containers.log)"
+    echo
+  fi
   hermes-services status
   echo
   if api_check; then echo "signal-cli daemon: healthy at $API"
@@ -110,6 +114,16 @@ check() { if eval "$2" >/dev/null 2>&1; then printf '  ok    %s\n' "$1"; else pr
 
 cmd_doctor() {
   local acct H S gpid
+  # Wait for first-boot image pulls / container startup instead of spewing
+  # "no such object" errors while `hermes-containers up` is still running.
+  if ! ctr_running "$HS_HERMES_CTR" || ! ctr_running "$HS_SIGNAL_CTR"; then
+    /opt/hermes-signal/bin/hermes-containers ensure || {
+      echo
+      echo "Containers failed to start. Last lines of /tmp/hermes-containers.log:" >&2
+      tail -n 20 /tmp/hermes-containers.log 2>/dev/null >&2 || true
+      return 1
+    }
+  fi
   acct="$(sig_account)"; H="docker exec $HS_HERMES_CTR"; S="docker exec $HS_SIGNAL_CTR"
   echo "Containers"
   /opt/hermes-signal/bin/hermes-containers check | sed 's/^/ /'
