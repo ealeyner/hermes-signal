@@ -186,9 +186,22 @@ if [ "$DRY_RUN" != 1 ]; then
     if [ -r /dev/tty ] && [ -w /dev/tty ]; then
       echo
       echo "Setting up nightly root-VM rotation schedule ('$SCHEDULE_NAME' at $ROTATE_TIME $TIMEZONE)."
-      echo "  Create a least-privilege PAT at: https://app.docker.com/settings/personal-access-tokens"
-      echo "  Scope: \"No repository access\" + \"Allow Cloud Sandboxes access\" (sandbox:use)"
+      echo "  Scope: \"Read-only\" (repo) + \"Allow Cloud Sandboxes access\" (sandbox:use)"
       [ -n "${DOCKER_USERNAME:-}" ] && echo "  Docker username: ${DOCKER_USERNAME} (detected from ${DETECTED_USER_SRC:-env})"
+      pat_url="https://app.docker.com/settings/personal-access-tokens"
+      opener=""
+      if command -v open >/dev/null 2>&1; then opener="open"
+      elif command -v xdg-open >/dev/null 2>&1; then opener="xdg-open"
+      fi
+      if [ -n "$opener" ]; then
+        read -r -p "  Open $pat_url in your browser to create one? [Y/n] " open_ans </dev/tty
+        case "${open_ans:-y}" in
+          n|N|no|NO) ;;
+          *) "$opener" "$pat_url" >/dev/null 2>&1 || true ;;
+        esac
+      else
+        echo "  Create one at: $pat_url"
+      fi
       [ "$OPTIONAL" = 1 ] && echo "  Press Enter with an empty token to skip for now."
       if [ -z "${DOCKER_USERNAME:-}" ]; then
         read -r -p "  Docker username: " DOCKER_USERNAME </dev/tty

@@ -39,7 +39,7 @@ Container images (`hs-hermes`, `hs-signal`, `hs-browser`) already auto-upgrade i
 
 **Credential safety rules:**
 - NEVER commit, log, or echo `DOCKER_PAT`.
-- Recommend creating a least-privilege PAT at `https://app.docker.com/settings/personal-access-tokens` with **No repository access** + **Allow Cloud Sandboxes access (`sandbox:use`)** (auto-generated Docker Desktop CLI tokens lack `sandbox:use`).
+- Recommend creating a PAT at `https://app.docker.com/settings/personal-access-tokens` with **Read-only** (repo) + **Allow Cloud Sandboxes access (`sandbox:use`)** (auto-generated Docker Desktop CLI tokens lack `sandbox:use`).
 - Ask the user to run `setup-cloud.sh` / `setup-rotator.sh` interactively (they auto-detect the Docker username, prompt securely from `/dev/tty` up front before provisioning, and clean up their `0600` temp env file on exit) OR provide `DOCKER_PAT` via their own environment.
 
 ```bash
