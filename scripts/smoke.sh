@@ -72,19 +72,20 @@ need "acp subcommand exists" docker exec smoke-hermes hermes acp --help >/dev/nu
 need "agent has no root, sudo or docker" bash -c "[ \"\$(docker exec smoke-hermes id -u)\" = 1000 ] && ! docker exec smoke-hermes sh -c 'command -v sudo docker' >/dev/null 2>&1"
 docker rm -f smoke-hermes >/dev/null; docker volume rm -f hs-smoke-cache hs-smoke-local hs-smoke-config >/dev/null 2>&1 || true
 
-echo "== browser image: self-contained Chromium on DHI Debian 13"
+echo "== browser image: self-contained Chromium Headless Shell on DHI Debian 13"
 BR=(docker run --rm "${RO[@]}" --entrypoint bash "$browser" -c)
-need "Chromium binary present" "${BR[@]}" 'test -x /usr/bin/chromium'
-need "chromium --version runs" "${BR[@]}" '/usr/bin/chromium --version'
+need "Chromium Headless Shell binary present" "${BR[@]}" 'test -x /usr/lib/chromium/chromium-headless-shell'
+need "chromium-headless-shell --version runs" "${BR[@]}" '/usr/lib/chromium/chromium-headless-shell --version'
+need "certutil (NSS proxy CA trust) present" "${BR[@]}" 'command -v certutil >/dev/null'
 need "cdp-forward is valid Python" "${BR[@]}" "python3 -c \"import ast; ast.parse(open('/opt/hermes-signal/bin/cdp-forward').read())\""
 need "browser entrypoint syntax is valid" "${BR[@]}" "bash -n /opt/hermes-signal/bin/browser-container-entry"
 # Chromium with its own sandbox on needs the user namespaces the seccomp profile allows; some CI hosts
 # (AppArmor-restricted userns) refuse them, so this is reported, not enforced (the sandbox check does it).
 if docker run --rm --cap-drop ALL --security-opt no-new-privileges --security-opt "seccomp=$here/../base/etc/seccomp-chromium.json" \
      --read-only --tmpfs /tmp:rw,exec,nosuid,size=512m --shm-size 512m --entrypoint bash "$browser" \
-     -c "/usr/bin/chromium --headless=new --disable-gpu --user-data-dir=/tmp/p --dump-dom about:blank 2>&1 | grep -q '<html'"; then
-  echo "ok    Chromium runs headless with its own sandbox on"
+     -c "/usr/lib/chromium/chromium-headless-shell --disable-gpu --user-data-dir=/tmp/p --dump-dom about:blank 2>&1 | grep -q '<html'"; then
+  echo "ok    Chromium Headless Shell runs with its own sandbox on"
 else
-  echo "::warning::Chromium did not run with its sandbox on on this host (check on a real sandbox: hermes-containers check)"
+  echo "::warning::Chromium Headless Shell did not run with its sandbox on on this host (check on a real sandbox: hermes-containers check)"
 fi
 echo "smoke test passed"

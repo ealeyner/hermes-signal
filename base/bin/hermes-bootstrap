@@ -9,6 +9,8 @@ set -euo pipefail
 
 export HOME="${HOME:-/home/agent}"
 HERMES_HOME="${HERMES_HOME%/}"
+WORKSPACE="${WORKSPACE_DIR:-$HOME/workspace}"
+WORKSPACE="${WORKSPACE%/}"
 
 if [ "$(id -u)" = 0 ]; then
   echo "hermes-bootstrap must run as the agent user, not root" >&2
@@ -18,7 +20,7 @@ fi
 exec 9>"/tmp/.hermes-bootstrap-$(id -u).lock"
 flock 9
 
-mkdir -p "$HERMES_HOME/logs"
+mkdir -p "$HERMES_HOME/logs" "$WORKSPACE"
 chmod 0700 "$HERMES_HOME" 2>/dev/null || true
 log="$HERMES_HOME/logs/kit-bootstrap.log"
 
@@ -42,6 +44,24 @@ if [ "$HS_ROLE" = sandbox ] && [ -r "$HS_PERSIST_STATE" ] \
       echo "Restored persisted Hermes state."
     else
       echo "warning: failed to restore $HS_PERSIST_STATE (see $log)" >&2
+    fi
+  fi
+fi
+
+# Restore persisted compact workspace files on a fresh sandbox when empty.
+if [ "$HS_ROLE" = sandbox ] && [ -r "$HS_PERSIST_WORKSPACE" ] \
+   && [ -z "$(ls -A "$WORKSPACE" 2>/dev/null)" ]; then
+  entries=""
+  if ! entries="$(tar -tzf "$HS_PERSIST_WORKSPACE" 2>/dev/null)"; then
+    echo "warning: ignoring unreadable persisted workspace $HS_PERSIST_WORKSPACE" >&2
+  elif grep -qE '(^/|(^|/)\.\.(/|$))' <<<"$entries"; then
+    echo "warning: ignoring persisted workspace with unsafe paths: $HS_PERSIST_WORKSPACE" >&2
+  else
+    echo "Restoring persisted workspace from $HS_PERSIST_WORKSPACE ..."
+    if tar -xzf "$HS_PERSIST_WORKSPACE" -C "$WORKSPACE" --no-same-owner >>"$log" 2>&1; then
+      echo "Restored persisted workspace."
+    else
+      echo "warning: failed to restore $HS_PERSIST_WORKSPACE (see $log)" >&2
     fi
   fi
 fi

@@ -152,7 +152,9 @@ capabilities:
             set -eu
             if [ -d /var/lib/hermes-signal ]; then
               chmod 0755 /var/lib/hermes-signal
-              [ -f /var/lib/hermes-signal/hermes-state.tar.gz ] && chown 1000:1000 /var/lib/hermes-signal/hermes-state.tar.gz && chmod 0600 /var/lib/hermes-signal/hermes-state.tar.gz || true
+              for f in hermes-state.tar.gz hermes-workspace.tar.gz; do
+                [ -f "/var/lib/hermes-signal/$f" ] && chown 1000:1000 "/var/lib/hermes-signal/$f" && chmod 0600 "/var/lib/hermes-signal/$f" || true
+              done
             fi
             chown 1000:1000 /home/agent/.hermes
             chmod 0700 /home/agent/.hermes
@@ -169,16 +171,17 @@ capabilities:
         # Prepare ~/.hermes and restore persisted cloud-volume state if present (<1s).
         - command: [/opt/hermes-signal/bin/hermes-bootstrap]
           user: "1000"
-          env: [HOME, HERMES_HOME]
+          env: [HOME, HERMES_HOME, WORKSPACE_DIR]
           description: Prepare ~/.hermes and restore persisted state if present
       startup:
         # Starts the containers in the background (the first start pulls the
         # DHI runtime images) and returns; the `hermes` launcher waits for them.
         - command: [/opt/hermes-signal/bin/hermes-services, start]
           user: "1000"
-          # Proxy vars are listed explicitly: hook env is deny-by-default and the
-          # containers get their egress settings from here.
-          env: [HOME, HERMES_HOME, HERMES_KIT_AUTOUPDATE, HERMES_KIT_AUTOUPDATE_TIME, HERMES_KIT_AUTOUPDATE_TZ, HERMES_KIT_BROWSER, HERMES_KIT_SIGNAL_MODE, HERMES_KIT_SKILLS_REPO, HERMES_KIT_SKILLS_REF, WORKSPACE_DIR, NODE_USE_ENV_PROXY, SSL_CERT_FILE, REQUESTS_CA_BUNDLE, HTTPS_PROXY, HTTP_PROXY, NO_PROXY, https_proxy, http_proxy, no_proxy, JAVA_TOOL_OPTIONS]
+          # Proxy and credential placeholder vars are listed explicitly: hook env
+          # is deny-by-default and the containers get their egress/auth settings
+          # from here.
+          env: [HOME, HERMES_HOME, HERMES_KIT_AUTOUPDATE, HERMES_KIT_AUTOUPDATE_TIME, HERMES_KIT_AUTOUPDATE_TZ, HERMES_KIT_BROWSER, HERMES_KIT_SIGNAL_MODE, HERMES_KIT_SKILLS_REPO, HERMES_KIT_SKILLS_REF, WORKSPACE_DIR, NODE_USE_ENV_PROXY, SSL_CERT_FILE, REQUESTS_CA_BUNDLE, HTTPS_PROXY, HTTP_PROXY, NO_PROXY, https_proxy, http_proxy, no_proxy, JAVA_TOOL_OPTIONS, GH_TOKEN, GITHUB_TOKEN, DOCKER_INFERENCE_TOKEN, OPENAI_API_KEY, ANTHROPIC_API_KEY, GEMINI_API_KEY, GOOGLE_GENERATIVE_AI_API_KEY, SBX_CRED_ANTHROPIC_MODE, SBX_CRED_DOCKER_MODE, SBX_CRED_GOOGLE_MODE, SBX_CRED_OPENAI_MODE, SBX_CRED_GITHUB_MODE]
           description: Start the signal, Hermes, and optional browser containers
 
   - type: com.docker.sandbox/agent-context@1
@@ -189,22 +192,42 @@ capabilities:
       content: |
         ## Hermes sandbox (hermes-signal kit)
 
-        - You are inside a locked-down DHI Python 3.14 container: no root, no
-          Docker, read-only system files (writable: `~/.hermes`, the workspace,
-          `/tmp`). Signal runs in a different container (`http://signal:8080`)
-          and (unless disabled via `browser=false`) Chromium runs in another;
+        - You are inside a locked-down DHI Python 3.14 container (`hs-hermes`):
+          no root, no Docker, read-only system files (writable: `~/.hermes`,
+          `~/workspace`, `/tmp`). Signal runs in a separate container
+          (`hs-signal` at `http://signal:8080`) and (unless disabled via
+          `browser=false`) Chromium Headless Shell runs in another (`hs-browser`);
           neither's data is reachable from here, and you shouldn't try.
-        - Hermes itself is packaged read-only at `/opt/hermes-agent`, while your
-          state (config, `.env`, skills, memories, cron, DBs) lives in `~/.hermes`.
-          The admin plane checks daily at 01:00 Pacific for updated container
-          images (and notifies the operator on Signal if the root VM image
-          updates); run `hermes-signal update` from the sandbox admin shell to
-          check/upgrade on demand. Use `hermes gateway restart`; never start a
-          second gateway with `hermes gateway run` or `nohup`.
+        - **Memory & cgroups:** `/sys/fs/cgroup/memory.max` inside this
+          container is `hs-hermes`'s own share of the sandbox VM (not the whole
+          VM). `hs-signal` and `hs-browser` have separate memory limits. If a
+          heavy JS/ad page crashes a browser tab, the operator can check
+          per-container peaks and OOM counters with `hermes-signal status` or
+          run the sandbox on a larger cloud shape (`--type small`).
+        - **Persistence:** Hermes itself is packaged read-only at
+          `/opt/hermes-agent`. Your state lives in `~/.hermes` (config, `.env`,
+          skills, memories, cron, DBs) and working files in `~/workspace`. On
+          cloud sandboxes with a persistent volume attached, the host admin
+          plane automatically snapshots `~/.hermes` and compact `~/workspace`
+          files to `/var/lib/hermes-signal` (invisible from inside `hs-hermes`
+          by design) every 30 minutes and on stop/rotate, and restores them on
+          recreate. `~/.cache`, `~/.local`, and `~/.config` are local container
+          volumes only.
+        - **Updates & gateway:** The admin plane checks daily at 00:30 Pacific
+          (configurable via `autoUpdateTime`/`autoUpdateTz`) for updated
+          container images (and notifies the operator on Signal if the root VM
+          image updates); run `hermes-signal update` from the sandbox admin
+          shell to check/upgrade on demand. Use `hermes gateway restart`; never
+          start a second gateway with `hermes gateway run` or `nohup`.
         - Linking Signal, the allowlist and diagnostics (`hermes-signal ...`) are
           done by the human from the sandbox's admin shell, not from here.
-        - Models come from Docker AI Models (docker/inference). There are no
-          provider API keys in this sandbox; don't ask for or create any.
+        - **Models & proxy credentials:** Models come from Docker AI Models
+          (`docker/inference`), and the host egress proxy injects auth for
+          configured services (for example, `GH_TOKEN`/`GITHUB_TOKEN` holds a
+          proxy placeholder swapped at egress, so `gh` and `api.github.com`
+          work without real keys on disk). Always check `GH_TOKEN` / `gh auth
+          status` or test `https://api.github.com/user` before starting an
+          interactive login flow. Don't ask for or create provider API keys.
         - Persist environment exports in `~/.hermes/.env`.
   - type: com.docker.sandbox/agent-context@2
     optional: true

@@ -154,6 +154,19 @@ cmd_doctor() {
     echo "        root image update available: $(cat "$HS_ROOT_UPDATE_FILE") (recreate sandbox to apply)"
   fi
   check "TLS to github.com through the proxy" "$H curl -fsS -o /dev/null --max-time 10 https://api.github.com" "check the kit network policy"
+  if [ -n "${GH_TOKEN:-}" ]; then
+    check "proxy GitHub token forwarded to hs-hermes" "$H sh -c '[ -n \"\${GH_TOKEN:-}\" ]'" "hermes-containers up (recreate container to pass GH_TOKEN)"
+  fi
+  local c ctrs=("$HS_HERMES_CTR" "$HS_SIGNAL_CTR") oom
+  browser_enabled && ctrs+=("$HS_BROWSER_CTR")
+  for c in "${ctrs[@]}"; do
+    if ctr_running "$c"; then
+      oom="$(docker exec "$c" sh -c 'oom=0; [ -r /sys/fs/cgroup/memory.events ] && while read -r k v; do [ "$k" = oom_kill ] && oom="$v"; done < /sys/fs/cgroup/memory.events; echo "$oom"' 2>/dev/null || echo 0)"
+      if [ "${oom:-0}" -gt 0 ]; then
+        printf '  WARN  %s had %s cgroup OOM kill(s)\n        → run `hermes-signal status` for memory peaks; heavy browsing may need --type small\n' "$c" "$oom"
+      fi
+    fi
+  done
   echo "Signal"
   local smode; smode="$(docker exec "$HS_SIGNAL_CTR" printenv HS_SIGNAL_MODE 2>/dev/null || echo note-to-self)"
   echo "        mode: $smode"
@@ -239,8 +252,24 @@ tar_hermes_state() {
   [ "$rc" -eq 0 ] || [ "$rc" -eq 1 ]
 }
 
+tar_workspace_state() {
+  local ws="${WORKSPACE_DIR:-$HOME/workspace}" dest="$1"
+  [ -d "$ws" ] || return 1
+  # Archive compact workspace files as uid 1000, skipping disposable build/venv
+  # caches that would bloat the 89 MB cloud volume.
+  tar -C "$ws" \
+    --warning=no-file-changed \
+    --exclude=node_modules --exclude=.venv --exclude=venv --exclude=__pycache__ \
+    --exclude=.pytest_cache --exclude=.mypy_cache --exclude=.ruff_cache \
+    --exclude=.cache --exclude=target --exclude=dist --exclude=build --exclude=.next \
+    --exclude='*.tmp' --exclude='*.log' \
+    -czf "$dest" .
+  local rc=$?
+  [ "$rc" -eq 0 ] || [ "$rc" -eq 1 ]
+}
+
 cmd_save() {
-  local quiet=0 tmp sz
+  local quiet=0 tmp sz ws="${WORKSPACE_DIR:-$HOME/workspace}"
   [ "${1:-}" = "--quiet" ] && quiet=1
   umask 077
   as_root install -d -m 0755 "$HS_PERSIST_DIR"
@@ -257,11 +286,40 @@ cmd_save() {
     sz="$(du -h "$HS_PERSIST_STATE" | awk '{print $1}')"
     echo "Saved Hermes state to $HS_PERSIST_STATE ($sz)"
   fi
+
+  # Also persist compact ~/workspace files when non-empty and enough headroom
+  # (>= 20 MB) remains on /var/lib/hermes-signal so Signal keys and ~/.hermes
+  # can never be crowded out.
+  if [ -d "$ws" ] && [ -n "$(ls -A "$ws" 2>/dev/null)" ]; then
+    local wtmp avail_kb prev_kb new_kb budget_kb
+    wtmp="$(mktemp /tmp/hermes-workspace.XXXXXX.tar.gz)"
+    if tar_workspace_state "$wtmp"; then
+      avail_kb="$(df -Pk "$HS_PERSIST_DIR" 2>/dev/null | awk 'NR==2 {print $4}')"
+      prev_kb="$(du -sk "$HS_PERSIST_WORKSPACE" 2>/dev/null | awk '{print $1}')"
+      new_kb="$(du -sk "$wtmp" 2>/dev/null | awk '{print $1}')"
+      budget_kb=$(( ${avail_kb:-0} + ${prev_kb:-0} - 20480 ))
+      if [ "${new_kb:-0}" -le "$budget_kb" ]; then
+        chmod 600 "$wtmp"
+        as_root mv -f "$wtmp" "$HS_PERSIST_WORKSPACE"
+        as_root chown "$(id -u):$(id -g)" "$HS_PERSIST_WORKSPACE"
+        as_root chmod 600 "$HS_PERSIST_WORKSPACE"
+        if [ "$quiet" = 0 ]; then
+          sz="$(du -h "$HS_PERSIST_WORKSPACE" | awk '{print $1}')"
+          echo "Saved workspace to $HS_PERSIST_WORKSPACE ($sz)"
+        fi
+      else
+        rm -f "$wtmp"
+        [ "$quiet" = 0 ] && echo "Skipped workspace save (${new_kb:-?} KB exceeds headroom on $HS_PERSIST_DIR; keep large files in git)" >&2
+      fi
+    else
+      rm -f "$wtmp"
+    fi
+  fi
 }
 
 cmd_backup() {
   local out="${1:-/tmp/hermes-signal-backup-$(date -u +%Y%m%d-%H%M%S).tar.gz}"
-  local stage was_signal=0 was_gateway=0 resumed=0 ver=""
+  local stage was_signal=0 was_gateway=0 resumed=0 ver="" ws="${WORKSPACE_DIR:-$HOME/workspace}"
   umask 077
   stage="$(mktemp -d)"
 
@@ -292,18 +350,27 @@ cmd_backup() {
   tar_hermes_state "$stage/hermes.tar.gz" || { cleanup_backup; die "failed to archive $HERMES_HOME"; }
 
   local members=(manifest.txt hermes.tar.gz)
+  if [ -d "$ws" ] && [ -n "$(ls -A "$ws" 2>/dev/null)" ]; then
+    if tar_workspace_state "$stage/workspace.tar.gz"; then
+      chmod 600 "$stage/workspace.tar.gz"
+      members+=(workspace.tar.gz)
+    fi
+  fi
+  local has_signal=no
   if as_root test -d "$SIGNAL_DIR" && [ -n "$(as_root ls -A "$SIGNAL_DIR" 2>/dev/null)" ]; then
     as_root tar -C "$SIGNAL_DIR" -czf "$stage/signal.tar.gz" . || { cleanup_backup; die "failed to archive $SIGNAL_DIR"; }
     as_root chown "$(id -u):$(id -g)" "$stage/signal.tar.gz"
     chmod 600 "$stage/signal.tar.gz"
     members+=(signal.tar.gz)
+    has_signal=yes
   fi
 
   {
     printf 'format=hermes-signal-backup-v1\n'
     printf 'created=%s\n' "$(date -u +%FT%TZ)"
     [ -n "$ver" ] && printf 'hermes=%s\n' "$ver"
-    printf 'signal=%s\n' "$([ "${#members[@]}" -ge 3 ] && echo yes || echo no)"
+    printf 'signal=%s\n' "$has_signal"
+    printf 'workspace=%s\n' "$([ -f "$stage/workspace.tar.gz" ] && echo yes || echo no)"
   } > "$stage/manifest.txt"
 
   mkdir -p "$(dirname "$out")"
@@ -319,7 +386,7 @@ cmd_backup() {
 }
 
 cmd_restore() {
-  local src="${1:-}" stage was_signal=0 resumed=0
+  local src="${1:-}" stage was_signal=0 resumed=0 ws="${WORKSPACE_DIR:-$HOME/workspace}"
   [ -n "$src" ] || die "usage: hermes-signal restore <archive.tar.gz>"
   [ -f "$src" ] || die "archive not found: $src"
 
@@ -327,8 +394,10 @@ cmd_restore() {
   check_tar_paths "$src"
   stage="$(mktemp -d)"
   tar -xzf "$src" -C "$stage" --no-same-owner || { rm -rf "$stage"; die "failed to unpack $src"; }
-  [ -f "$stage/hermes.tar.gz" ] || [ -f "$stage/signal.tar.gz" ] || { rm -rf "$stage"; die "not a hermes-signal backup (missing hermes.tar.gz / signal.tar.gz)"; }
+  [ -f "$stage/hermes.tar.gz" ] || [ -f "$stage/signal.tar.gz" ] || [ -f "$stage/workspace.tar.gz" ] \
+    || { rm -rf "$stage"; die "not a hermes-signal backup (missing hermes.tar.gz / signal.tar.gz / workspace.tar.gz)"; }
   [ -f "$stage/hermes.tar.gz" ] && check_tar_paths "$stage/hermes.tar.gz"
+  [ -f "$stage/workspace.tar.gz" ] && check_tar_paths "$stage/workspace.tar.gz"
   [ -f "$stage/signal.tar.gz" ] && check_tar_paths "$stage/signal.tar.gz"
 
   exec 8>/tmp/hermes-containers-up.lock
@@ -362,6 +431,12 @@ cmd_restore() {
           "$HERMES_HOME"/projects.db-wal "$HERMES_HOME"/projects.db-shm
     tar -xzf "$stage/hermes.tar.gz" -C "$HERMES_HOME" --no-same-owner \
       || { cleanup_restore; die "failed to restore $HERMES_HOME"; }
+  fi
+
+  if [ -f "$stage/workspace.tar.gz" ]; then
+    mkdir -p "$ws"
+    tar -xzf "$stage/workspace.tar.gz" -C "$ws" --no-same-owner \
+      || { cleanup_restore; die "failed to restore $ws"; }
   fi
 
   if [ -f "$stage/signal.tar.gz" ]; then

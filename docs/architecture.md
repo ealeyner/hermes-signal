@@ -28,7 +28,7 @@ Any agent with a terminal and a messaging channel can be prompt-injected. `herme
 
 - **Thin workload image (~288 MB compressed, ~1.2 MB over `sbx/shell`):** `base/Dockerfile` installs only `qrencode`, `PyYAML` (for `docker/inference`'s Hermes adapter), and ~20 KB of admin-plane scripts. No multi-GB seed copy on boot — cloud creates finish in ~10–12 seconds even on 1 vCPU / 2 GiB.
 - **Immutable Hermes runtime:** `hs-hermes` is built `FROM dhi.io/python:3.14-debian13-dev` with Hermes Agent installed read-only at `/opt/hermes-agent/.venv`. Only user state (`config.yaml`, `.env`, skills, memories, cron, SQLite DBs) is writable in `~/.hermes`.
-- **Self-contained optional browser:** `hs-browser` is built `FROM dhi.io/debian-base:trixie-dev` with native multi-arch Chromium (`/usr/bin/chromium`), mounts zero files from `~/.hermes`, keeps Chromium's own renderer sandbox ON via `base/etc/seccomp-chromium.json`, and shuts down after 5 minutes idle (~10 MB idle RAM). Set `--kit-arg hermes-signal.browser=false` to skip it completely.
+- **Self-contained optional browser:** `hs-browser` is built `FROM dhi.io/debian-base:trixie-dev` with native multi-arch `chromium-headless-shell` (`/usr/lib/chromium/chromium-headless-shell`), imports the sandbox egress proxy CA into NSS, mounts zero files from `~/.hermes`, keeps Chromium's own renderer sandbox ON via `base/etc/seccomp-chromium.json`, and shuts down after 5 minutes idle (~10 MB idle RAM). Set `--kit-arg hermes-signal.browser=false` to skip it completely.
 - **Process model:** The startup hook launches active containers in the background. Inside `hs-hermes`, `supervisord` runs the Hermes gateway with `--external-supervisor` (exit 78 parks cleanly until Signal is linked).
 
 ## Docker Hub images & repo layout
@@ -62,7 +62,7 @@ hub/                  Docker Hub overview pages
 | **Workload image** | `docker.io/sbx/shell` (DHI Debian 13), pinned by digest, + `qrencode`, `PyYAML`, and admin scripts. |
 | **`hs-hermes`** | `dhi.io/python:3.14-debian13-dev`, pinned by digest. `apt` prefers `+dhi` hardened packages. |
 | **`hs-signal`** | `dhi.io/eclipse-temurin:25-jdk-dev` (Java 25), pinned by digest. |
-| **`hs-browser`** | `dhi.io/debian-base:trixie-dev`, pinned by digest, + Debian 13 `chromium` (`+dhi` shared libs). |
+| **`hs-browser`** | `dhi.io/debian-base:trixie-dev`, pinned by digest, + Debian 13 `chromium-headless-shell` (`+dhi` shared libs) + `libnss3-tools`. |
 | **Not hardened** | `signal-cli` and the aarch64 `libsignal` binary (SHA-256 checksum-pinned downloads), and Hermes's PyPI wheels installed into `/opt/hermes-agent/.venv`. |
 
 Building locally requires a free Docker login to `dhi.io`; running the published images does not.

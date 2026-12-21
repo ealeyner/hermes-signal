@@ -8,5 +8,29 @@ set -uo pipefail
 export HS_BROWSER_MANAGED=1
 export HS_BROWSER_TOOLS="${HS_BROWSER_TOOLS:-/opt/hermes-tools}"
 export HS_BROWSER_IDLE_SECS="${HS_BROWSER_IDLE_SECS:-300}"
+export HOME="${HOME:-/tmp}"
+
+# Chromium on Linux uses NSS ($HOME/.pki/nssdb) for locally trusted CAs and
+# ignores SSL_CERT_FILE. Import any sandbox egress proxy CA certs mounted from
+# the host so TLS to proxy-intercepted hosts succeeds without disabling TLS
+# verification.
+if command -v certutil >/dev/null 2>&1 && [ -d /usr/local/share/ca-certificates ]; then
+  shopt -s nullglob
+  ca_files=(/usr/local/share/ca-certificates/*.crt /usr/local/share/ca-certificates/*.pem)
+  shopt -u nullglob
+  if [ "${#ca_files[@]}" -gt 0 ]; then
+    nssdb="$HOME/.pki/nssdb"
+    mkdir -p "$nssdb"
+    if [ ! -f "$nssdb/cert9.db" ]; then
+      certutil -d "sql:$nssdb" -N --empty-password >/dev/null 2>&1 || true
+    fi
+    for ca in "${ca_files[@]}"; do
+      [ -r "$ca" ] || continue
+      name="sbx-$(basename "$ca")"
+      certutil -d "sql:$nssdb" -A -t "C,," -n "$name" -i "$ca" >/dev/null 2>&1 || true
+    done
+  fi
+fi
+
 LISTEN_IP="${HS_BROWSER_IP:-0.0.0.0}"
 exec python3 -I /opt/hermes-signal/bin/cdp-forward "$LISTEN_IP" 9222 127.0.0.1 9223

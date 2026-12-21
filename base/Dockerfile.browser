@@ -1,22 +1,23 @@
 # syntax=docker/dockerfile:1
 #
 # The browser container: a Docker Hardened Images Debian 13 base + native
-# multi-arch Chromium (with hardened +dhi shared libraries where available).
-# Self-contained: mounts none of Hermes's files. Runs on demand as uid 1000 with
-# a read-only rootfs and Chromium's own sandbox ON (via seccomp-chromium.json).
+# multi-arch Chromium Headless Shell (with hardened +dhi shared libraries where
+# available). Self-contained: mounts none of Hermes's files. Runs on demand as
+# uid 1000 with a read-only rootfs, Chromium's own sandbox ON (via
+# seccomp-chromium.json), and NSS trust for the sandbox egress proxy CA.
 ARG BASE=dhi.io/debian-base:trixie-dev
 FROM ${BASE}
 USER root
 RUN apt-get update && apt-get install -y --no-install-recommends \
-      bash ca-certificates python3 chromium fonts-liberation \
+      bash ca-certificates python3 chromium-headless-shell libnss3-tools fonts-liberation \
  && rm -rf /var/lib/apt/lists/* \
  && echo 'agent:x:1000:1000::/home/agent:/bin/bash' >> /etc/passwd \
  && echo 'agent:x:1000:' >> /etc/group \
  && install -d -o 1000 -g 1000 /home/agent \
  && chmod 1777 /tmp \
- && /usr/bin/chromium --version
+ && /usr/lib/chromium/chromium-headless-shell --version
 COPY --chmod=0755 bin/browser-container-entry bin/cdp-forward /opt/hermes-signal/bin/
 ENV HERMES_SIGNAL_ROLE=browser-container \
-    HS_BROWSER_BIN=/usr/bin/chromium
+    HS_BROWSER_BIN=/usr/lib/chromium/chromium-headless-shell
 USER 1000:1000
 ENTRYPOINT ["/opt/hermes-signal/bin/browser-container-entry"]

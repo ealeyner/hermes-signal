@@ -12,7 +12,8 @@ curl -fsSL https://raw.githubusercontent.com/mcavage/hermes-signal/main/scripts/
 
 What the volume stores:
 - `/var/lib/hermes-signal/signal-cli/` — Signal identity keys (uid `1001`, bind-mounted only into `hs-signal`).
-- `/var/lib/hermes-signal/hermes-state.tar.gz` — compact Hermes user-state archive, auto-saved every 30 minutes and on `hermes-services stop`, auto-restored on recreate by `hermes-bootstrap`.
+- `/var/lib/hermes-signal/hermes-state.tar.gz` — compact Hermes user-state archive (`~/.hermes`), auto-saved every 30 minutes and on `hermes-services stop`, auto-restored on recreate by `hermes-bootstrap`.
+- `/var/lib/hermes-signal/hermes-workspace.tar.gz` — compact `~/workspace` archive (excludes `node_modules`, `.venv`, build caches; saved automatically whenever >= 20 MB headroom remains on the cloud volume), auto-restored on recreate by `hermes-bootstrap`.
 
 Cloud volumes snapshot **on sandbox exit**, so always stop cleanly before removing a sandbox:
 

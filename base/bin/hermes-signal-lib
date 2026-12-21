@@ -33,10 +33,11 @@ HS_ROOT_UPDATE_FILE=/var/lib/hermes-signal-state/root-update-available
 HS_ROOT_NOTIFIED_FILE=/var/lib/hermes-signal-state/root-update-notified
 HS_BROWSER_STATE_FILE=/var/lib/hermes-signal-state/browser-enabled
 
-# Compact Hermes user-state archive stored on the 89 MB cloud volume when
-# mounted at /var/lib/hermes-signal.
+# Compact Hermes user-state and workspace archives stored on the 89 MB cloud
+# volume when mounted at /var/lib/hermes-signal.
 HS_PERSIST_DIR=/var/lib/hermes-signal
 HS_PERSIST_STATE=/var/lib/hermes-signal/hermes-state.tar.gz
+HS_PERSIST_WORKSPACE=/var/lib/hermes-signal/hermes-workspace.tar.gz
 
 # Immutable Hermes CLI inside hs-hermes (built on DHI Python 3.14).
 HERMES_REAL_BIN=/opt/hermes-agent/.venv/bin/hermes
