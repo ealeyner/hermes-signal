@@ -90,9 +90,10 @@ capabilities:
 
   # Hermes user state (config, .env, sessions, skills, memories, cron, DBs).
   # Local sandboxes keep this volume across `sbx rm` + re-create under the same
-  # name; cloud sandboxes keep it on disk across stop/resume (or persist via
-  # `-v <vol>:/var/lib/hermes-signal`).
+  # name; cloud sandboxes don't provision kit volumes (persist via `-v <vol>:/var/lib/hermes-signal`),
+  # so mark optional to match long-running@1.
   - type: com.docker.sandbox/volume@1
+    optional: true
     config:
       path: /home/agent/.hermes
       size: 20g

@@ -49,42 +49,115 @@ DETECTED_PAT_SRC=""
 die() { echo "setup-rotator: $*" >&2; exit 1; }
 
 # Auto-detect Docker username and long-lived PAT (dckr_pat_*) from Docker's
-# credential store (~/.docker/config.json -> credsStore / auths) so signed-in
-# users don't have to re-enter credentials. Never auto-uses short-lived OAuth
-# JWTs (eyJ...), which would expire before the nightly schedule runs.
+# credential store (~/.docker/config.json -> credHelpers / credsStore / auths,
+# plus common credential helpers on macOS/Linux). Never auto-uses short-lived
+# OAuth JWTs (eyJ...), which would expire before the nightly schedule runs.
 detect_docker_creds() {
-  local cfg="${DOCKER_CONFIG:-$HOME/.docker}/config.json"
-  [ -r "$cfg" ] || return 0
   command -v python3 >/dev/null 2>&1 || return 0
-  local res u="" s="" src=""
-  res="$(python3 - "$cfg" <<'PY' 2>/dev/null || true
-import base64, json, shutil, subprocess, sys
-cfg = json.load(open(sys.argv[1]))
-server = "https://index.docker.io/v1/"
-store = (cfg.get("credHelpers") or {}).get(server) or cfg.get("credsStore") or ""
-u = s = src = ""
-if store:
-    helper = shutil.which(f"docker-credential-{store}")
-    if helper:
-        p = subprocess.run([helper, "get"], input=server + "\n", text=True, capture_output=True)
+  local cfg="${DOCKER_CONFIG:-$HOME/.docker}/config.json"
+  local out u="" s="" src=""
+  out="$(python3 - "$cfg" <<'PY' 2>/dev/null || true
+import base64, json, os, shutil, subprocess, sys
+
+cfg_path = sys.argv[1]
+cfg = {}
+if os.path.isfile(cfg_path):
+    try:
+        cfg = json.load(open(cfg_path))
+    except Exception:
+        cfg = {}
+
+extra_dirs = [
+    "/usr/local/bin",
+    "/opt/homebrew/bin",
+    os.path.expanduser("~/.docker/bin"),
+    "/Applications/Docker.app/Contents/Resources/bin",
+]
+search_path = os.environ.get("PATH", "") + ":" + ":".join(extra_dirs)
+
+def find_helper(store):
+    return shutil.which(f"docker-credential-{store}", path=search_path) if store else None
+
+servers = [
+    "https://index.docker.io/v1/",
+    "docker.io",
+    "dhi.io",
+    "https://index.docker.io/v1/access-token",
+    "https://index.docker.io/v1/refresh-token",
+]
+cred_helpers = cfg.get("credHelpers") or {}
+default_store = cfg.get("credsStore") or ""
+
+stores = []
+for st in [default_store, "desktop", "osxkeychain", "secretservice", "pass", "wincred"]:
+    if st and st not in stores:
+        stores.append(st)
+
+best_user = ""
+best_user_src = ""
+best_pat = ""
+best_pat_src = ""
+
+def consider(u, sec, src):
+    global best_user, best_user_src, best_pat, best_pat_src
+    u = (u or "").strip()
+    sec = (sec or "").strip()
+    if u and not best_user:
+        best_user, best_user_src = u, src
+    if sec.startswith("dckr_pat_") and not best_pat:
+        best_pat, best_pat_src = sec, src
+        if u:
+            best_user, best_user_src = u, src
+
+# 1. Try configured/known credential helpers across standard Docker Hub keys.
+for srv in servers:
+    st_list = ([cred_helpers[srv]] if srv in cred_helpers else []) + stores
+    for st in st_list:
+        helper = find_helper(st)
+        if not helper:
+            continue
+        p = subprocess.run([helper, "get"], input=srv + "\n", text=True, capture_output=True)
         if p.returncode == 0 and p.stdout.strip():
-            d = json.loads(p.stdout)
-            u = (d.get("Username") or "").strip()
-            s = (d.get("Secret") or "").strip()
-            src = f"docker-credential-{store}"
-if not u:
-    auth = ((cfg.get("auths") or {}).get(server) or {}).get("auth") or ""
-    if auth:
-        raw = base64.b64decode(auth).decode("utf-8", errors="ignore")
-        if ":" in raw:
-            u, s = raw.split(":", 1)
-            src = sys.argv[1]
-if not s.startswith("dckr_pat_"):
-    s = ""
-print(f"{u}\t{s}\t{src}")
+            try:
+                d = json.loads(p.stdout)
+                consider(d.get("Username"), d.get("Secret"), f"docker-credential-{st}")
+            except Exception:
+                pass
+        if best_user and best_pat:
+            break
+    if best_user and best_pat:
+        break
+
+# 2. Fallback: plain base64 auths in ~/.docker/config.json.
+if not (best_user and best_pat):
+    auths = cfg.get("auths") or {}
+    for srv in servers + list(auths.keys()):
+        entry = auths.get(srv)
+        if not isinstance(entry, dict):
+            continue
+        auth = entry.get("auth") or ""
+        if auth:
+            try:
+                raw = base64.b64decode(auth).decode("utf-8", errors="ignore")
+                if ":" in raw:
+                    u, sec = raw.split(":", 1)
+                    consider(u, sec, cfg_path)
+            except Exception:
+                pass
+        if best_user and best_pat:
+            break
+
+# Emit 3 lines (never tab-delimited, so empty fields cannot shift in bash read).
+print(best_user)
+print(best_pat)
+print(best_pat_src or best_user_src)
 PY
 )"
-  IFS=$'\t' read -r u s src <<<"$res"
+  {
+    IFS= read -r u || true
+    IFS= read -r s || true
+    IFS= read -r src || true
+  } <<<"$out"
   if [ -z "${DOCKER_USERNAME:-}" ] && [ -n "$u" ]; then
     DOCKER_USERNAME="$u"
     DETECTED_USER_SRC="$src"
