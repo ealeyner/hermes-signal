@@ -23,6 +23,8 @@
 #   --update-tz TZ        IANA timezone for updates (default: America/Los_Angeles)
 #   --no-rotator          Skip setting up the nightly root-VM rotator schedule
 #                         (enabled by default, 30 min after --update-time)
+#   --no-wait             Return immediately after sandbox create without waiting
+#                         for the first-boot container image pulls to finish
 #   --dry-run             Print commands without executing
 set -euo pipefail
 
@@ -39,6 +41,7 @@ UPDATE_TIME="00:30"
 UPDATE_TZ="America/Los_Angeles"
 WITH_ROTATOR=1
 ROTATOR_EXPLICIT=0
+WAIT_READY=1
 DRY_RUN=0
 DETECTED_USER_SRC=""
 
@@ -160,9 +163,10 @@ while [ "$#" -gt 0 ]; do
     --update-tz|--tz) UPDATE_TZ="${2:?--update-tz requires an IANA timezone}"; shift 2 ;;
     --with-rotator)   WITH_ROTATOR=1; ROTATOR_EXPLICIT=1; shift ;;
     --no-rotator)     WITH_ROTATOR=0; shift ;;
+    --no-wait)        WAIT_READY=0; shift ;;
     --dry-run)        DRY_RUN=1; shift ;;
     -h|--help)
-      sed -n '2,28p' "$0" | sed 's/^# \{0,1\}//'
+      sed -n '2,30p' "$0" | sed 's/^# \{0,1\}//'
       exit 0 ;;
     *) die "unknown option: $1 (see --help)" ;;
   esac
@@ -252,9 +256,16 @@ if [ "$DRY_RUN" = 1 ]; then
   printf 'sbx'
   printf ' %q' "${run_args[@]}"
   echo
+  if [ "$WAIT_READY" = 1 ]; then
+    echo "sbx --cloud exec $SANDBOX_NAME /opt/hermes-signal/bin/hermes-containers ensure"
+  fi
 else
   echo "Launching cloud sandbox '$SANDBOX_NAME' ..."
   sbx "${run_args[@]}"
+  if [ "$WAIT_READY" = 1 ]; then
+    echo "Waiting for DHI containers to pull and start (first boot takes ~2-3 min) ..."
+    sbx --cloud exec "$SANDBOX_NAME" /opt/hermes-signal/bin/hermes-containers ensure
+  fi
 fi
 
 # 3. Set up the daily root-VM rotator schedule using the preflight-resolved creds.
