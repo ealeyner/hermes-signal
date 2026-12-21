@@ -1,9 +1,9 @@
 #!/bin/bash
 # Smoke-test a build of the four images the way the kit uses them (no Docker-in-Docker):
-#   workload  seeds Hermes into a volume (the first-create path)
-#   hermes    starts from that volume, answers telemetry, supervises the gateway
-#   signal    signal-cli loads libsignal and reaches Signal; the entrypoint parks until linked
-#   browser   Hermes's Chromium resolves all its libraries and (where the host allows) runs
+#   workload  thin sbx/shell admin plane: sub-second bootstrap, YAML Python for docker/inference, scripts
+#   hermes    DHI Python 3.14 + immutable Hermes: answers telemetry, supervises the gateway
+#   signal    DHI Java 25 + signal-cli: loads libsignal, reaches Signal, parks until linked
+#   browser   DHI Debian 13 + native Chromium: self-contained, sandboxed headless launch
 #
 #   scripts/smoke.sh <workload> <hermes> <signal> <browser> [expected-hermes-release]
 # Used by CI (.github/workflows/publish.yml); also runs locally on a built set.
@@ -36,16 +36,21 @@ out="$(docker run --rm "${RO[@]}" --tmpfs /data/signal-cli:rw,uid=1001,gid=1001,
 need "signal account lookup parses accounts.json" test "$out" = "+15551234567"
 need "signal-proxy is valid Python" docker run --rm --entrypoint python3 "$signal" -c "import ast; ast.parse(open('/opt/hermes-signal/bin/signal-proxy').read())"
 
-echo "== workload image: first create seeds the volume"
-out="$(docker run --rm --entrypoint bash "$workload" -c 'hermes-bootstrap 2>&1')"; echo "$out"
-need "bootstrap used the seed baked into the image" grep -q '^Seeded:' <<<"$out"
-need "admin scripts are present" docker run --rm --entrypoint bash "$workload" -c 'for f in hermes-containers hermes-services hermes-signal hermes-autoupdate; do bash -n /opt/hermes-signal/bin/$f; done'
+echo "== workload image: thin admin plane (no 3 GB seed)"
+out="$(docker run --rm --entrypoint bash "$workload" -c '
+  set -euo pipefail
+  hermes-bootstrap 2>&1
+  /opt/hermes-agent/app/.venv/bin/python -c "import yaml; print(\"yaml ok\")"
+')"; echo "$out"
+need "bootstrap prepared ~/.hermes cleanly" grep -q '^Hermes state directory ready:' <<<"$out"
+need "hermes-python provides YAML for docker/inference" grep -q '^yaml ok$' <<<"$out"
+need "no 3 GB seed left in workload image" docker run --rm --entrypoint bash "$workload" -c 'test ! -e /opt/hermes-seed'
+need "admin scripts are present and valid" docker run --rm --entrypoint bash "$workload" -c 'for f in hermes-containers hermes-services hermes-signal hermes-autoupdate hermes-bootstrap; do bash -n /opt/hermes-signal/bin/$f; done'
 need "autoupdate computes next 01:00 PT window" docker run --rm --entrypoint bash "$workload" -c 'out="$(/opt/hermes-signal/bin/hermes-autoupdate --next)"; echo "$out"; grep -Eq "^[0-9]+ [0-9]{4}-[0-9]{2}-[0-9]{2} 01:00:00 P[SD]T$" <<<"$out"'
-cid="$(docker create "$workload")"; mkdir -p "$tmp/home"
-docker cp "$cid:/opt/hermes-seed/." "$tmp/home/"; docker rm "$cid" >/dev/null
-chmod -R a+rwX "$tmp/home"
 
-echo "== hermes container: starts from the seeded volume"
+echo "== hermes container: DHI Python 3.14 + immutable Hermes"
+mkdir -p "$tmp/home"
+docker run --rm -u root -v "$tmp/home:/home/agent/.hermes" --entrypoint sh "$workload" -c 'chown 1000:1000 /home/agent/.hermes && chmod 0700 /home/agent/.hermes'
 docker run -d --name smoke-hermes "${RO[@]}" -v "$tmp/home:/home/agent/.hermes" \
   -v hs-smoke-cache:/home/agent/.cache -v hs-smoke-local:/home/agent/.local -v hs-smoke-config:/home/agent/.config \
   -e HERMES_KIT_AUTOUPDATE=true "$hermes" >/dev/null
@@ -57,31 +62,27 @@ done
 echo "$status"
 version="$(docker exec smoke-hermes hermes --version 2>&1 | head -n1)"; echo "installed: $version"
 if [ -n "$expect" ] && ! grep -qF "${expect#v}" <<<"$version"; then
-  echo "::warning::latest release is $expect but the seeded Hermes reports: $version"
+  echo "::warning::latest release is $expect but the packaged Hermes reports: $version"
 fi
 need "hermes-gateway supervised" grep -Eq '^hermes-gateway +(RUNNING|STARTING|EXITED|BACKOFF)' <<<"$status"
 need "telemetry question answered (off)" grep -q '^telemetry:' "$tmp/home/config.yaml"
 need "gateway run --external-supervisor exists" grep -q -- '--external-supervisor' <<<"$(docker exec smoke-hermes hermes gateway run --help 2>&1)"
-need "update --yes exists" grep -q -- '--yes' <<<"$(docker exec smoke-hermes hermes update --help 2>&1)"
 need "chat --oneshot exists" grep -q -- '--oneshot' <<<"$(docker exec smoke-hermes hermes chat --help 2>&1)"
+need "acp subcommand exists" docker exec smoke-hermes hermes acp --help >/dev/null 2>&1
 need "agent has no root, sudo or docker" bash -c "[ \"\$(docker exec smoke-hermes id -u)\" = 1000 ] && ! docker exec smoke-hermes sh -c 'command -v sudo docker' >/dev/null 2>&1"
 docker rm -f smoke-hermes >/dev/null; docker volume rm -f hs-smoke-cache hs-smoke-local hs-smoke-config >/dev/null 2>&1 || true
 
-echo "== browser image: Chromium's libraries resolve and it runs"
-chrome_in='f=$(find /opt/hermes-tools/chromium-*/ -maxdepth 3 -type f -name chrome | head -n1); echo "$f"'
-BR=(docker run --rm "${RO[@]}" -v "$tmp/home/tools:/opt/hermes-tools:ro" --entrypoint bash "$browser" -c)
-chrome="$("${BR[@]}" "$chrome_in")"
-need "Chromium found in the mounted tools" test -n "$chrome"
-missing="$("${BR[@]}" "ldd $chrome 2>&1 | grep -c 'not found' || true")"
-need "no unresolved shared libraries" test "$missing" = 0
-need "chrome --version runs" "${BR[@]}" "$chrome --version"
+echo "== browser image: self-contained Chromium on DHI Debian 13"
+BR=(docker run --rm "${RO[@]}" --entrypoint bash "$browser" -c)
+need "Chromium binary present" "${BR[@]}" 'test -x /usr/bin/chromium'
+need "chromium --version runs" "${BR[@]}" '/usr/bin/chromium --version'
 need "cdp-forward is valid Python" "${BR[@]}" "python3 -c \"import ast; ast.parse(open('/opt/hermes-signal/bin/cdp-forward').read())\""
 need "browser entrypoint syntax is valid" "${BR[@]}" "bash -n /opt/hermes-signal/bin/browser-container-entry"
 # Chromium with its own sandbox on needs the user namespaces the seccomp profile allows; some CI hosts
 # (AppArmor-restricted userns) refuse them, so this is reported, not enforced (the sandbox check does it).
 if docker run --rm --cap-drop ALL --security-opt no-new-privileges --security-opt "seccomp=$here/../base/etc/seccomp-chromium.json" \
-     --read-only --tmpfs /tmp:rw,exec,nosuid,size=512m --shm-size 512m -v "$tmp/home/tools:/opt/hermes-tools:ro" --entrypoint bash "$browser" \
-     -c "$chrome --headless=new --disable-gpu --user-data-dir=/tmp/p --dump-dom about:blank 2>&1 | grep -q '<html'"; then
+     --read-only --tmpfs /tmp:rw,exec,nosuid,size=512m --shm-size 512m --entrypoint bash "$browser" \
+     -c "/usr/bin/chromium --headless=new --disable-gpu --user-data-dir=/tmp/p --dump-dom about:blank 2>&1 | grep -q '<html'"; then
   echo "ok    Chromium runs headless with its own sandbox on"
 else
   echo "::warning::Chromium did not run with its sandbox on on this host (check on a real sandbox: hermes-containers check)"

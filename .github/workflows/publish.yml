@@ -1,20 +1,20 @@
 name: publish
 
-# Every 12 hours: find the latest Hermes release, rebuild the base image on the current
-# sbx/shell, prove on amd64 and arm64 that signal-cli works and that Hermes's
-# installer and CLI still match what the kit expects, then publish the base
-# image and the kit to Docker Hub.
+# Every day at 05:23 UTC (plus pushes to main and manual triggers):
+# check for security updates across sbx/shell, DHI Python 3.14, DHI Debian 13,
+# DHI Java 25, and the latest NousResearch/hermes-agent release. Build the thin
+# workload image (<5 MB on top of sbx/shell) and the three DHI-based container
+# images (hermes, signal, browser), smoke-test on amd64 and arm64, and publish.
 #
-# The base image carries the current stable Hermes as a seed (/opt/hermes-seed).
-# A new sandbox copies it into its ~/.hermes volume, where Hermes owns it and
-# updates itself with `hermes update` (daily at 01:00 PT, suspending services; see
-# base/bin/hermes-autoupdate). This workflow refuses to publish if the newest
-# Hermes breaks the kit.
+# Running sandboxes auto-check daily at 01:00 Pacific:
+#  * Newer hermes/signal/browser DHI images are pulled and rolled automatically.
+#  * If the root workload image (sbx/shell DHI base) moved forward, the sandbox
+#    messages the operator on Signal so they can recreate cleanly.
 #
-# Publishes four Docker Hub repos: hermes-signal-base (the workload image), hermes-signal-runtime
-# (the three container images: hermes, signal, browser, each on a Docker Hardened Images base),
-# hermes-signal-workload (the workload kit) and hermes-signal (a kit set: workload + docker/inference),
-# the one to run.
+# Publishes four Docker Hub repos: hermes-signal-base (thin workload image),
+# hermes-signal-runtime (hermes, signal, browser DHI containers),
+# hermes-signal-workload (workload kit) and hermes-signal (kit set: workload +
+# docker/inference), the one to run.
 #
 # Setup (repo Settings > Secrets and variables > Actions):
 #   secret   DOCKERHUB_USERNAME   Docker Hub user that owns the repos
@@ -24,7 +24,7 @@ name: publish
 
 on:
   schedule:
-    - cron: "23 5,17 * * *"
+    - cron: "23 5 * * *"
   workflow_dispatch:
     inputs:
       force:
@@ -52,9 +52,9 @@ env:
   HERMES_REPO: NousResearch/hermes-agent
   SBX_SHELL: docker.io/sbx/shell:latest
   # Docker Hardened Images bases for the three containers (free; dhi.io needs a Docker login).
+  DHI_PYTHON: dhi.io/python:3.14-debian13-dev
   DHI_DEBIAN: dhi.io/debian-base:trixie-dev
   DHI_JAVA: dhi.io/eclipse-temurin:25-jdk-dev
-  DHI_TOOLS: dhi.io/python:3.14-debian13-dev
 
 jobs:
   prepare:
@@ -65,9 +65,9 @@ jobs:
       publish: ${{ steps.plan.outputs.publish }}
       hermes: ${{ steps.plan.outputs.hermes }}
       shell_digest: ${{ steps.plan.outputs.shell_digest }}
+      python_digest: ${{ steps.plan.outputs.python_digest }}
       debian_digest: ${{ steps.plan.outputs.debian_digest }}
       java_digest: ${{ steps.plan.outputs.java_digest }}
-      tools_digest: ${{ steps.plan.outputs.tools_digest }}
       fp: ${{ steps.plan.outputs.fp }}
       date: ${{ steps.plan.outputs.date }}
       kit_version: ${{ steps.plan.outputs.kit_version }}
@@ -96,14 +96,14 @@ jobs:
 
           hermes="$(gh api "repos/$HERMES_REPO/releases/latest" --jq .tag_name)"
           shell_digest="$(docker buildx imagetools inspect "$SBX_SHELL" --format '{{.Manifest.Digest}}')"
+          python_digest="$(docker buildx imagetools inspect "$DHI_PYTHON" --format '{{.Manifest.Digest}}')"
           debian_digest="$(docker buildx imagetools inspect "$DHI_DEBIAN" --format '{{.Manifest.Digest}}')"
           java_digest="$(docker buildx imagetools inspect "$DHI_JAVA" --format '{{.Manifest.Digest}}')"
-          tools_digest="$(docker buildx imagetools inspect "$DHI_TOOLS" --format '{{.Manifest.Digest}}')"
           kit_version="$(sed -n 's/^version: *"\{0,1\}\([0-9][^"]*\)"\{0,1\} *$/\1/p' kit/hermes-signal.yaml | head -n1)"
 
           # Everything that determines the published bytes or the verdict of the smoke test.
           fp="$({
-            echo "$shell_digest"; echo "$debian_digest"; echo "$java_digest"; echo "$tools_digest"; echo "$hermes"
+            echo "$shell_digest"; echo "$python_digest"; echo "$debian_digest"; echo "$java_digest"; echo "$hermes"
             git ls-files base kit kit-set scripts/smoke.sh | LC_ALL=C sort | xargs sha256sum
           } | sha256sum | cut -c1-12)"
 
@@ -116,7 +116,7 @@ jobs:
 
           publish=true
           if [ "$FORCE" != true ] && docker buildx imagetools inspect "docker.io/$NS/hermes-signal:fp-$fp" >/dev/null 2>&1; then
-            echo "::notice::Nothing changed (Hermes $hermes, sbx/shell ${shell_digest:7:12}, repo files): fp-$fp is already published."
+            echo "::notice::Nothing changed (Hermes $hermes, sbx/shell ${shell_digest:7:12}, DHI bases, repo files): fp-$fp is already published."
             publish=false
           fi
 
@@ -124,9 +124,9 @@ jobs:
             echo "publish=$publish"
             echo "hermes=$hermes"
             echo "shell_digest=$shell_digest"
+            echo "python_digest=$python_digest"
             echo "debian_digest=$debian_digest"
             echo "java_digest=$java_digest"
-            echo "tools_digest=$tools_digest"
             echo "fp=$fp"
             echo "date=$(date -u +%Y%m%d)"
             echo "kit_version=$kit_version"
@@ -142,12 +142,12 @@ jobs:
           - { arch: amd64, runner: ubuntu-24.04 }
           - { arch: arm64, runner: ubuntu-24.04-arm }
     runs-on: ${{ matrix.runner }}
-    timeout-minutes: 60
+    timeout-minutes: 45
     env:
       SHELL_DIGEST: ${{ needs.prepare.outputs.shell_digest }}
+      PYTHON_DIGEST: ${{ needs.prepare.outputs.python_digest }}
       DEBIAN_DIGEST: ${{ needs.prepare.outputs.debian_digest }}
       JAVA_DIGEST: ${{ needs.prepare.outputs.java_digest }}
-      TOOLS_DIGEST: ${{ needs.prepare.outputs.tools_digest }}
       HERMES: ${{ needs.prepare.outputs.hermes }}
       FP: ${{ needs.prepare.outputs.fp }}
     steps:
@@ -169,23 +169,26 @@ jobs:
                   --label "org.opencontainers.image.revision=${{ github.sha }}"
                   --label "io.github.mcavage.hermes-signal.tested-hermes=${HERMES}")
           plat="linux/${{ matrix.arch }}"
-          cache="docker.io/$NS/hermes-signal-base:buildcache-${{ matrix.arch }}"
-          # workload: sbx/shell + admin scripts + the Hermes seed (the slow one, so cached)
+          hcache="docker.io/$NS/hermes-signal-runtime:buildcache-hermes-${{ matrix.arch }}"
+          # workload: thin admin plane (<5 MB on top of sbx/shell; no 3 GB seed)
           docker buildx build base/ --platform "$plat" "${labels[@]}" \
-            --build-arg "BASE_IMAGE=${SBX_SHELL%:*}@${SHELL_DIGEST}" --build-arg "HERMES_RELEASE=${HERMES}" \
-            --cache-from "type=registry,ref=$cache" \
-            --cache-to "type=registry,ref=$cache,mode=max,image-manifest=true,oci-mediatypes=true,ignore-error=true" \
+            --build-arg "BASE_IMAGE=${SBX_SHELL%:*}@${SHELL_DIGEST}" \
             --load -t workload-under-test
           # the three containers, each on its own Docker Hardened Images base (pinned by digest)
           docker buildx build base/ -f base/Dockerfile.hermes --platform "$plat" "${labels[@]}" \
-            --build-arg "BASE=${DHI_DEBIAN%:*}@${DEBIAN_DIGEST}" --load -t hermes-under-test
+            --build-arg "BASE=${DHI_PYTHON%:*}@${PYTHON_DIGEST}" \
+            --build-arg "HERMES_RELEASE=${HERMES}" \
+            --cache-from "type=registry,ref=$hcache" \
+            --cache-to "type=registry,ref=$hcache,mode=max,image-manifest=true,oci-mediatypes=true,ignore-error=true" \
+            --load -t hermes-under-test
           docker buildx build base/ -f base/Dockerfile.browser --platform "$plat" "${labels[@]}" \
             --build-arg "BASE=${DHI_DEBIAN%:*}@${DEBIAN_DIGEST}" --load -t browser-under-test
           docker buildx build base/ -f base/Dockerfile.signal --platform "$plat" "${labels[@]}" \
-            --build-arg "JAVA_IMAGE=${DHI_JAVA%:*}@${JAVA_DIGEST}" --build-arg "TOOLS_IMAGE=${DHI_TOOLS%:*}@${TOOLS_DIGEST}" \
+            --build-arg "JAVA_IMAGE=${DHI_JAVA%:*}@${JAVA_DIGEST}" \
+            --build-arg "TOOLS_IMAGE=${DHI_PYTHON%:*}@${PYTHON_DIGEST}" \
             --load -t signal-under-test
 
-      - name: Smoke test (seed + hermes + signal-cli + browser)
+      - name: Smoke test (workload + DHI hermes + signal-cli + Chromium browser)
         run: scripts/smoke.sh workload-under-test hermes-under-test signal-under-test browser-under-test "$HERMES"
 
       - name: Push per-arch images
@@ -277,8 +280,8 @@ jobs:
           {
             echo "### Published"
             echo
-            echo "- Hermes release tested against: \`$HERMES\`"
-            echo "- Workload image: \`${{ steps.base.outputs.ref }}\`"
+            echo "- Hermes release packaged on DHI Python 3.14: \`$HERMES\`"
+            echo "- Workload image (thin sbx/shell): \`${{ steps.base.outputs.ref }}\`"
             echo "- Containers: hermes \`${{ steps.base.outputs.hermes_ref }}\`, signal \`${{ steps.base.outputs.signal_ref }}\`, browser \`${{ steps.base.outputs.browser_ref }}\`"
             echo "- Workload kit: \`${{ steps.kit.outputs.ref }}\`"
             echo "- Kit to run: \`${{ steps.set.outputs.ref }}\` (tags: latest, $DATE, ${{ steps.set.outputs.version }}, fp-$FP)"

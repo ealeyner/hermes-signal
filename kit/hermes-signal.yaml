@@ -4,17 +4,20 @@
 # people run is the set in ../kit-set, which adds docker/inference (Docker AI
 # Models) so there are no personal API keys in the sandbox.
 #
-#   image          sbx/shell (Docker Hardened Images) + admin scripts + a Hermes seed
-#   ~/.hermes      volume: Hermes (git checkout, owned by the agent), config, sessions, skills
-#   three containers, each from its own Docker Hardened Images based image: hermes, signal-cli, Chromium
+#   image          sbx/shell (Docker Hardened Images) + tiny admin plane (<5 MB)
+#   ~/.hermes      user state (config, .env, sessions, skills, memories, cron, DBs)
+#   containers     each on a Docker Hardened Images base:
+#                    hs-hermes   DHI Python 3.14 + immutable Hermes Agent
+#                    hs-signal   DHI Java 25 + signal-cli
+#                    hs-browser  DHI Debian 13 + Chromium (optional, default on)
 schemaVersion: "3"
 kind: workload
 displayName: Hermes Agent (Signal), workload only
 description: >-
-  Nous Research's Hermes Agent and Signal (signal-cli), with Hermes, signal-cli
-  and Chromium in separate locked-down containers. Building block of
-  mcavage/hermes-signal, which adds Docker AI Models.
-version: "2.0.0"
+  Nous Research's Hermes Agent and Signal (signal-cli), with Hermes (DHI Python
+  3.14), signal-cli (DHI Java 25) and optional Chromium in separate locked-down
+  containers. Building block of mcavage/hermes-signal, which adds Docker AI Models.
+version: "3.0.0"
 licenses: [MIT]
 sourceUrl: https://github.com/mcavage/hermes-signal
 iconUrl: https://raw.githubusercontent.com/mcavage/hermes-signal/main/assets/icon.png
@@ -22,34 +25,29 @@ iconUrl: https://raw.githubusercontent.com/mcavage/hermes-signal/main/assets/ico
 args:
   base:
     default: docker.io/mcavage/hermes-signal-base:latest
-    description: Base image (built from ../base). Must be public for the web console.
+    description: Base workload image (built from ../base). Must be public for the web console.
     buildArg: BASE_IMAGE
   autoUpdate:
     default: "true"
     enum: ["true", "false"]
-    description: Run `hermes update --yes` daily at 01:00 Pacific, suspending services during the update
+    description: Check daily at 01:00 Pacific for updated Hermes/Signal/Browser DHI images (auto-upgrades containers) and notify on Signal if the root sandbox image moved forward
     env: HERMES_KIT_AUTOUPDATE
   hermesImage:
     default: docker.io/mcavage/hermes-signal-runtime:hermes
-    description: Image for the Hermes container (a Docker Hardened Images base). Must be public; the sandbox's Docker engine pulls it anonymously.
+    description: Image for the Hermes container (DHI Python 3.14 + Hermes Agent). Must be public; the sandbox's Docker engine pulls it anonymously.
     buildArg: HERMES_IMAGE
   signalImage:
     default: docker.io/mcavage/hermes-signal-runtime:signal
-    description: Image for the signal-cli container (Docker Hardened Images Java base). Must be public.
+    description: Image for the signal-cli container (DHI Java 25 + signal-cli). Must be public.
     buildArg: SIGNAL_IMAGE
   browserImage:
     default: docker.io/mcavage/hermes-signal-runtime:browser
-    description: Image for the browser container (Docker Hardened Images base + Chromium libraries). Must be public.
+    description: Image for the browser container (DHI Debian 13 + Chromium). Must be public.
     buildArg: BROWSER_IMAGE
-  channel:
-    default: stable
-    enum: [stable, main]
-    description: Hermes release channel for the first install (later, `hermes update --set-channel`)
-    env: HERMES_KIT_CHANNEL
   browser:
     default: "true"
     enum: ["true", "false"]
-    description: Install Hermes's Chromium for browser tools (false skips the baked-in Hermes seed and runs the upstream installer)
+    description: Run the isolated Chromium browser container (default true; set false for leaner pulls and lower memory when you don't need browser tools)
     env: HERMES_KIT_BROWSER
   signalMode:
     default: note-to-self
@@ -68,22 +66,22 @@ args:
     env: HERMES_KIT_SKILLS_REF
 
 # hermes-agent: mixins that integrate with Hermes (docker/inference) key off this name.
-provides: ["hermes-signal@2.0.0", "hermes-agent@2.0.0"]
+provides: ["hermes-signal@3.0.0", "hermes-agent@3.0.0"]
 
 capabilities:
   - type: com.docker.sandbox/sbx@1
 
   # Sized to fit the 2 GB "Included" cloud shape (on-demand Chromium, tuned
-  # signal-cli JVM, and a 01:00 PT update window that suspends services while
-  # `hermes update` runs).
+  # signal-cli JVM, and image-based 01:00 PT upgrades).
   - type: com.docker.sandbox/resources@1
     config:
       cpu: 2
       memory: 2g
 
-  # All Hermes state AND code. Local sandboxes keep this volume across
-  # `sbx rm` + re-create under the same name; cloud sandboxes keep it as part
-  # of their disk across stop/resume. Keep path/size stable across releases.
+  # Hermes user state (config, .env, sessions, skills, memories, cron, DBs).
+  # Local sandboxes keep this volume across `sbx rm` + re-create under the same
+  # name; cloud sandboxes keep it on disk across stop/resume (or persist via
+  # `-v <vol>:/var/lib/hermes-signal`).
   - type: com.docker.sandbox/volume@1
     config:
       path: /home/agent/.hermes
@@ -98,36 +96,11 @@ capabilities:
 
   - type: com.docker.sandbox/network-policy@1
     config:
-      install: &hermes-net
-        allow:
-          # Hermes installer + `hermes update` + its package manager (PM)
-          - hermesagent.com:443
-          - hermes-agent.nousresearch.com:443
-          - hermes-assets.nousresearch.com:443
-          - github.com:443
-          - api.github.com:443
-          - codeload.github.com:443
-          - raw.githubusercontent.com:443
-          - objects.githubusercontent.com:443
-          - release-assets.githubusercontent.com:443
-          - pypi.org:443
-          - files.pythonhosted.org:443
-          - nodejs.org:443
-          - registry.npmjs.org:443
-          - cdn.playwright.dev:443
-          - playwright.download.prss.microsoft.com:443
-          - ffmpeg.martin-riedl.de:443
-          # apt (Debian + DHI)
-          - deb.debian.org:80
-          - deb.debian.org:443
-          - dhi.io:80
-          - dhi.io:443
+      install:
+        allow: []
       runtime:
         allow:
-          # everything above, so `hermes update` / `hermes skills install` work
-          - hermesagent.com:443
-          - hermes-agent.nousresearch.com:443
-          - hermes-assets.nousresearch.com:443
+          # Hermes tools, skills sync, package lookups
           - github.com:443
           - api.github.com:443
           - codeload.github.com:443
@@ -136,16 +109,7 @@ capabilities:
           - release-assets.githubusercontent.com:443
           - pypi.org:443
           - files.pythonhosted.org:443
-          - nodejs.org:443
-          - registry.npmjs.org:443
-          - cdn.playwright.dev:443
-          - playwright.download.prss.microsoft.com:443
-          - ffmpeg.martin-riedl.de:443
-          - deb.debian.org:80
-          - deb.debian.org:443
-          - dhi.io:80
-          - dhi.io:443
-          # Nous (hermes model), model catalog
+          # Nous / model catalog
           - inference-api.nousresearch.com:443
           - portal.nousresearch.com:443
           - models.dev:443
@@ -155,7 +119,7 @@ capabilities:
           - "*.signal.org:443"
           # skills hub (hermes skills browse/install)
           - skills.sh:443
-          # the sandbox's Docker engine pulls the kit's own (runtime) image
+          # the sandbox's Docker engine + auto-updater pulls/checks container images
           - registry-1.docker.io:443
           - auth.docker.io:443
           - production.cloudflare.docker.com:443
@@ -169,8 +133,7 @@ capabilities:
       install:
         # A fresh volume mounts root-owned and hides the image's directory.
         # If an 89 MB cloud volume is attached at /var/lib/hermes-signal, ensure
-        # permissions so signal-cli (1001) and hermes-state.tar.gz (1000) work
-        # while the 3.6+ GB runtime stays on the sandbox's 9.9 GB root disk.
+        # permissions so signal-cli (1001) and hermes-state.tar.gz (1000) work.
         - command: |
             set -eu
             if [ -d /var/lib/hermes-signal ]; then
@@ -180,7 +143,7 @@ capabilities:
             chown 1000:1000 /home/agent/.hermes
             chmod 0700 /home/agent/.hermes
           user: "0"
-          description: Make the ~/.hermes volume agent-owned
+          description: Make ~/.hermes agent-owned
         # Stable per-sandbox machine-id (Chromium, dbus and telemetry IDs read it).
         - command: |
             [ -n "${SANDBOX_ID:-}" ] || exit 0
@@ -189,22 +152,20 @@ capabilities:
           user: "0"
           env: [SANDBOX_ID]
           description: Derive /etc/machine-id from SANDBOX_ID
-        # Install Hermes into the volume (skipped when a retained volume
-        # already has it — e.g. after `sbx rm` + re-create).
+        # Prepare ~/.hermes and restore persisted cloud-volume state if present (<1s).
         - command: [/opt/hermes-signal/bin/hermes-bootstrap]
           user: "1000"
-          env: [HOME, HERMES_HOME, HERMES_KIT_CHANNEL, HERMES_KIT_BROWSER, SSL_CERT_FILE, REQUESTS_CA_BUNDLE, HTTPS_PROXY, HTTP_PROXY, NO_PROXY, https_proxy, http_proxy, no_proxy]
-          description: Install Hermes into ~/.hermes (first create only)
+          env: [HOME, HERMES_HOME]
+          description: Prepare ~/.hermes and restore persisted state if present
       startup:
-        # Starts the three containers in the background (the first start pulls
-        # an image, which can outlast a cloud sandbox's startup deadline) and
-        # returns; the `hermes` launcher waits for them. Idempotent.
+        # Starts the containers in the background (the first start pulls the
+        # DHI runtime images) and returns; the `hermes` launcher waits for them.
         - command: [/opt/hermes-signal/bin/hermes-services, start]
           user: "1000"
           # Proxy vars are listed explicitly: hook env is deny-by-default and the
           # containers get their egress settings from here.
-          env: [HOME, HERMES_HOME, HERMES_KIT_AUTOUPDATE, HERMES_KIT_SIGNAL_MODE, HERMES_KIT_SKILLS_REPO, HERMES_KIT_SKILLS_REF, WORKSPACE_DIR, NODE_USE_ENV_PROXY, SSL_CERT_FILE, REQUESTS_CA_BUNDLE, HTTPS_PROXY, HTTP_PROXY, NO_PROXY, https_proxy, http_proxy, no_proxy, JAVA_TOOL_OPTIONS]
-          description: Start the signal, browser and Hermes containers
+          env: [HOME, HERMES_HOME, HERMES_KIT_AUTOUPDATE, HERMES_KIT_BROWSER, HERMES_KIT_SIGNAL_MODE, HERMES_KIT_SKILLS_REPO, HERMES_KIT_SKILLS_REF, WORKSPACE_DIR, NODE_USE_ENV_PROXY, SSL_CERT_FILE, REQUESTS_CA_BUNDLE, HTTPS_PROXY, HTTP_PROXY, NO_PROXY, https_proxy, http_proxy, no_proxy, JAVA_TOOL_OPTIONS]
+          description: Start the signal, Hermes, and optional browser containers
 
   - type: com.docker.sandbox/agent-context@1
     optional: true
@@ -214,17 +175,18 @@ capabilities:
       content: |
         ## Hermes sandbox (hermes-signal kit)
 
-        - You are inside a locked-down container: no root, no Docker, read-only
-          system files (writable: `~/.hermes`, the workspace, `/tmp`). Signal runs in
-          a different container (`http://signal:8080`) and Chromium in another;
+        - You are inside a locked-down DHI Python 3.14 container: no root, no
+          Docker, read-only system files (writable: `~/.hermes`, the workspace,
+          `/tmp`). Signal runs in a different container (`http://signal:8080`)
+          and (unless disabled via `browser=false`) Chromium runs in another;
           neither's data is reachable from here, and you shouldn't try.
-        - Hermes lives in `~/.hermes` (code at `~/.hermes/hermes-agent`, a git
-          checkout owned by `agent`). The admin plane updates it daily at
-          01:00 Pacific (unless the kit arg `autoUpdate` is false), briefly
-          suspending services during the update; use `hermes-signal update`
-          from the sandbox admin shell to update on demand. Use
-          `hermes gateway restart`; never start a second gateway with
-          `hermes gateway run` or `nohup`.
+        - Hermes itself is packaged read-only at `/opt/hermes-agent`, while your
+          state (config, `.env`, skills, memories, cron, DBs) lives in `~/.hermes`.
+          The admin plane checks daily at 01:00 Pacific for updated container
+          images (and notifies the operator on Signal if the root VM image
+          updates); run `hermes-signal update` from the sandbox admin shell to
+          check/upgrade on demand. Use `hermes gateway restart`; never start a
+          second gateway with `hermes gateway run` or `nohup`.
         - Linking Signal, the allowlist and diagnostics (`hermes-signal ...`) are
           done by the human from the sandbox's admin shell, not from here.
         - Models come from Docker AI Models (docker/inference). There are no

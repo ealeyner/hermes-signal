@@ -8,9 +8,10 @@ schemaVersion: "3"
 kind: set
 displayName: Hermes Agent (Signal)
 description: >-
-  Hermes Agent you can text on Signal, with Docker AI Models. Hermes, signal-cli
-  and Chromium run in separate locked-down containers; Hermes updates itself.
-version: "2.0.0"
+  Hermes Agent you can text on Signal, with Docker AI Models. Hermes (DHI Python
+  3.14), signal-cli (DHI Java 25) and optional Chromium run in separate
+  locked-down containers and auto-upgrade daily at 01:00 PT.
+version: "3.0.0"
 licenses: [MIT]
 sourceUrl: https://github.com/mcavage/hermes-signal
 iconUrl: https://raw.githubusercontent.com/mcavage/hermes-signal/main/assets/icon.png

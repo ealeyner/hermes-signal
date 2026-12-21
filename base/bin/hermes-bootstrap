@@ -1,127 +1,49 @@
 #!/bin/bash
-# Install Hermes into the persistent $HERMES_HOME volume using the upstream
-# installer, as the agent user. Idempotent: does nothing if Hermes is present.
-#
-# Why install at sandbox creation instead of baking it into the image:
-#  * the install is ~3 GB (code, PM environments, Node, Chromium), far over the
-#    64 MiB kit limit and slow to copy around
-#  * an agent-owned git checkout on a persistent volume is the layout
-#    `hermes update` is built for; an image-owned /opt install (the built-in
-#    kit) is marked updateMechanism=external and can't self-update
-#
-# Env knobs (set from kit args):
-#   HERMES_KIT_CHANNEL   stable (default) | main
-#   HERMES_KIT_BROWSER   true (default) | false   -- skip Chromium (~200 MB)
+# Prepare $HERMES_HOME on sandbox creation and restore compact user state from
+# a persisted cloud volume (/var/lib/hermes-signal/hermes-state.tar.gz) if
+# present. Idempotent and sub-second: Hermes itself lives in the DHI-based
+# hs-hermes container image (/opt/hermes-agent), so nothing heavy is copied
+# during sandbox creation.
 set -euo pipefail
 . /opt/hermes-signal/bin/hermes-signal-lib
 
 export HOME="${HOME:-/home/agent}"
-export SSL_CERT_FILE="${SSL_CERT_FILE:-/etc/ssl/certs/ca-certificates.crt}"
-export REQUESTS_CA_BUNDLE="${REQUESTS_CA_BUNDLE:-$SSL_CERT_FILE}"
+HERMES_HOME="${HERMES_HOME%/}"
 
 if [ "$(id -u)" = 0 ]; then
   echo "hermes-bootstrap must run as the agent user, not root" >&2
   exit 1
 fi
 
-mkdir -p "$HERMES_HOME/logs"
-log="$HERMES_HOME/logs/kit-bootstrap.log"
-
-exec 9>"$HERMES_HOME/.kit-bootstrap.lock"
+exec 9>"/tmp/.hermes-bootstrap-$(id -u).lock"
 flock 9
 
-if hermes_installed; then
-  # A volume that already holds Hermes (kept across re-creating the sandbox)
-  # may have been written by the agent. Record that, so the admin plane never
-  # executes anything from it; and don't run it here either.
-  if [ "$HS_ROLE" = sandbox ]; then
-    sudo -n install -d -m 0755 "$(dirname "$HS_DIRTY_MARKER")" && sudo -n install -m 0644 /dev/null "$HS_DIRTY_MARKER"
-  fi
-  echo "Hermes already installed in $HERMES_HOME"
-  exit 0
-fi
+mkdir -p "$HERMES_HOME/logs"
+chmod 0700 "$HERMES_HOME" 2>/dev/null || true
+log="$HERMES_HOME/logs/kit-bootstrap.log"
 
-channel="${HERMES_KIT_CHANNEL:-stable}"
+printf '=== hermes-bootstrap %s\n' "$(date -u +%FT%TZ)" >>"$log"
 
-restore_persisted_state() {
-  # If a cloud volume mounted at /var/lib/hermes-signal carries a saved Hermes
-  # user-state archive (skills, memories, cron, scripts, config.yaml, .env, DBs),
-  # unpack it on top of the freshly seeded runtime and mark the volume dirty.
-  [ "$HS_ROLE" = sandbox ] || return 0
-  [ -r "$HS_PERSIST_STATE" ] || return 0
-  if ! tar -tzf "$HS_PERSIST_STATE" >/dev/null 2>&1; then
+# Restore persisted user state on a fresh $HERMES_HOME (skip if config.yaml or
+# state.db already exists, e.g. on a retained local volume).
+if [ "$HS_ROLE" = sandbox ] && [ -r "$HS_PERSIST_STATE" ] \
+   && [ ! -f "$HERMES_HOME/state.db" ] && [ ! -f "$HERMES_HOME/.env" ]; then
+  entries=""
+  if ! entries="$(tar -tzf "$HS_PERSIST_STATE" 2>/dev/null)"; then
     echo "warning: ignoring unreadable persisted state $HS_PERSIST_STATE" >&2
-    return 0
-  fi
-  if tar -tzf "$HS_PERSIST_STATE" | grep -qE '(^/|(^|/)\.\.(/|$))'; then
+  elif grep -qE '(^/|(^|/)\.\.(/|$))' <<<"$entries"; then
     echo "warning: ignoring persisted state with unsafe paths: $HS_PERSIST_STATE" >&2
-    return 0
-  fi
-  echo "Restoring persisted Hermes state from $HS_PERSIST_STATE ..."
-  rm -f "$HERMES_HOME"/state.db-wal "$HERMES_HOME"/state.db-shm \
-        "$HERMES_HOME"/kanban.db-wal "$HERMES_HOME"/kanban.db-shm \
-        "$HERMES_HOME"/projects.db-wal "$HERMES_HOME"/projects.db-shm
-  tar -xzf "$HS_PERSIST_STATE" -C "$HERMES_HOME" --no-same-owner >>"$log" 2>&1 \
-    || { echo "warning: failed to restore $HS_PERSIST_STATE (see $log)" >&2; return 0; }
-  sudo -n install -d -m 0755 "$(dirname "$HS_DIRTY_MARKER")" && sudo -n install -m 0644 /dev/null "$HS_DIRTY_MARKER"
-  echo "Restored persisted Hermes state."
-}
-
-# Fast path: the image carries the stable release CI last tested (see the
-# Dockerfile). Copy it into the volume instead of installing. It was built with
-# the browser, so other choices fall through to the real installer. cp -n never
-# overwrites anything already in the volume.
-seed="${HERMES_SEED_DIR:-/opt/hermes-seed}"
-if [ -x "$seed/hermes-agent/.hermes/bin/hermes" ] && [ "$channel" = stable ] \
-   && case "${HERMES_KIT_BROWSER:-true}" in false|0|no) false ;; *) true ;; esac; then
-  echo "Seeding Hermes from the image into $HERMES_HOME ... (log: $log)"
-  if { echo "=== hermes-bootstrap seed $(date -u +%FT%TZ)"; cp -a -n "$seed/." "$HERMES_HOME/"; } >>"$log" 2>&1 \
-     && hermes_installed && "$HERMES_REAL_BIN" --version >/dev/null 2>&1; then
-    echo "Seeded: $("$HERMES_REAL_BIN" --version 2>/dev/null | head -n1)"
-    restore_persisted_state
-    exit 0
-  fi
-  echo "warning: seeding failed (see $log); running the upstream installer instead" >&2
-fi
-flags=(--non-interactive --no-gateway-service --skip-computer-use --channel "$channel")
-case "${HERMES_KIT_BROWSER:-true}" in
-  false|0|no) flags+=(--skip-browser) ;;
-esac
-
-echo "Installing Hermes ($channel) into $HERMES_HOME ... (log: $log)"
-tmp="$(mktemp -d)"
-trap 'rm -rf "$tmp"' EXIT
-curl -fsSL --retry 3 https://hermesagent.com/install.sh -o "$tmp/install.sh"
-rc=0
-{
-  echo "=== hermes-bootstrap $(date -u +%FT%TZ) flags: ${flags[*]}"
-  cd "$HOME"
-  HERMES_HOME="$HERMES_HOME" bash "$tmp/install.sh" "${flags[@]}"
-} >>"$log" 2>&1 || rc=$?
-
-# The installer exits non-zero when an *optional* app product (the web
-# dashboard) fails to build — typically a Node OOM below ~4 GB RAM — even
-# though the CLI, gateway and environments are fully installed. Don't fail
-# sandbox creation for that; `hermes update` retries the build later.
-if [ "$rc" -ne 0 ]; then
-  if hermes_installed && "$HERMES_REAL_BIN" --version >/dev/null 2>&1; then
-    echo "warning: installer exited $rc but Hermes is usable; optional parts failed:" >&2
-    grep -E "✗|⚠" "$log" | tail -n 5 | cut -c1-200 >&2
   else
-    echo "Hermes install failed (exit $rc); last lines of $log:" >&2
-    tail -n 30 "$log" | cut -c1-300 >&2
-    exit 1
+    echo "Restoring persisted Hermes state from $HS_PERSIST_STATE ..."
+    rm -f "$HERMES_HOME"/state.db-wal "$HERMES_HOME"/state.db-shm \
+          "$HERMES_HOME"/kanban.db-wal "$HERMES_HOME"/kanban.db-shm \
+          "$HERMES_HOME"/projects.db-wal "$HERMES_HOME"/projects.db-shm
+    if tar -xzf "$HS_PERSIST_STATE" -C "$HERMES_HOME" --no-same-owner >>"$log" 2>&1; then
+      echo "Restored persisted Hermes state."
+    else
+      echo "warning: failed to restore $HS_PERSIST_STATE (see $log)" >&2
+    fi
   fi
 fi
 
-if ! hermes_installed; then
-  echo "Installer finished but $HERMES_REAL_BIN is missing; see $log" >&2
-  exit 1
-fi
-# A failed *web dashboard* build (Node OOM on small sandboxes) is non-fatal
-# upstream; surface it so it isn't mysterious later.
-if grep -q "web UI build failed" "$log"; then
-  echo "note: Hermes's optional web UI failed to build (usually low memory). Re-run later with 'hermes update' on a larger sandbox." >&2
-fi
-restore_persisted_state
-echo "Installed: $("$HERMES_REAL_BIN" --version 2>/dev/null | head -n1)"
+echo "Hermes state directory ready: $HERMES_HOME"

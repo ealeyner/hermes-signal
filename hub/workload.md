@@ -2,7 +2,7 @@
 
 > **You probably want [`mcavage/hermes-signal`](https://hub.docker.com/r/mcavage/hermes-signal).** That kit set is this workload plus Docker's `docker/inference` mixin (Docker AI Models), and is what to run.
 
-This is the workload half: Hermes Agent and Signal (signal-cli) with Hermes, signal-cli and Chromium in three separate locked-down containers, a self-updating Hermes on a persistent volume, and no credentials of its own. Use it directly if you want to bring your own model mixin.
+This is the workload half: Hermes Agent and Signal (signal-cli) with Hermes (DHI Python 3.14), signal-cli (DHI Java 25) and optional Chromium in separate locked-down containers, daily 01:00 PT image self-upgrades, and no credentials of its own. Use it directly if you want to bring your own model mixin.
 
 ```bash
 sbx run mcavage/hermes-signal-workload:latest --kit <your model mixin>

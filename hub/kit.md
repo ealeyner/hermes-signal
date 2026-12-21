@@ -49,11 +49,11 @@ Use a **dedicated number** if you can. Linking your own account (and talking to 
 
 | | |
 |---|---|
-| **Hermes that updates itself** | A normal git checkout on a persistent volume. A fresh sandbox starts on the release CI last tested, then updates daily at 01:00 Pacific (briefly suspending services so it fits in 2 GB). |
-| **Isolated by default** | Three containers (hermes, signal-cli, Chromium): read-only root filesystem, no capabilities, non-root, no Docker socket, egress only through the sandbox proxy. The Signal keys never share a filesystem with the agent. `hermes-signal doctor` proves it from the inside. |
+| **Lean & self-updating** | Thin workload image (<5 MB on top of `sbx/shell`) for fast boots. Hermes is packaged read-only on DHI Python 3.14; every day at 01:00 PT the sandbox checks for newer DHI container images, upgrades them automatically, and messages you on Signal if the root `sbx/shell` image moved forward. |
+| **Isolated by default** | Up to three containers (hermes, signal-cli, optional Chromium): read-only root filesystem, no capabilities, non-root, no Docker socket, egress only through the sandbox proxy. Signal keys and Chromium never share a filesystem with the agent. `hermes-signal doctor` proves it from the inside. |
 | **No personal keys** | Models come from Docker AI Models via `docker/inference`. Telemetry is answered **off**. |
-| **Signal that works** | signal-cli 0.14 with Java 25 (and the arm64 libsignal build), allowed through the network policy. |
-| **Browser tools** | Chromium runs on demand in its own container with its own sandbox on and a throwaway profile, shutting down after 5 minutes idle. |
+| **Signal that works** | signal-cli 0.14 on DHI Java 25 (with the arm64 libsignal build), allowed through the network policy. |
+| **Optional browser tools** | Native Chromium runs on demand in its own container with its own sandbox on and a throwaway profile, shutting down after 5 minutes idle. Pass `browser=false` to skip it for leaner pulls. |
 
 ## Kit arguments
 
@@ -61,9 +61,8 @@ Pass with `--kit-arg hermes-signal.<name>=<value>`.
 
 | Argument | Default | Meaning |
 |---|---|---|
-| `autoUpdate` | `true` | Run `hermes update --yes` daily at 01:00 Pacific, suspending services during the update (`false` to opt out) |
-| `channel` | `stable` | Hermes release channel for the first install (`main` runs the upstream installer) |
-| `browser` | `true` | Include Hermes's Chromium (`false` runs the upstream installer without it) |
+| `autoUpdate` | `true` | Check daily at 01:00 Pacific for newer DHI container images (auto-upgrades containers) and notify on Signal if the root `sbx/shell` image moved forward (`false` to opt out) |
+| `browser` | `true` | Run the isolated Chromium browser container (`false` skips pulling/running `hs-browser` for leaner pulls and lower memory) |
 | `signalMode` | `note-to-self` | `note-to-self` drops all non-Note-to-Self messages/contacts/groups inside `hs-signal`; use `all` for a dedicated bot number |
 | `skillsRepo` / `skillsRef` | empty | An [agentskills.io](https://agentskills.io) repo mounted into Hermes, fast-forwarded on each start if clean |
 
@@ -80,10 +79,10 @@ Pass with `--kit-arg hermes-signal.<name>=<value>`.
 |---|---|
 | `latest` | Newest build |
 | `YYYYMMDD` | Build date |
-| `2.0.0` | Kit version (moves with rebuilds) |
-| `fp-<hash>` | Content fingerprint: Hermes release + base image + this repo's files |
+| `3.0.0` | Kit version (moves with rebuilds) |
+| `fp-<hash>` | Content fingerprint: Hermes release + base images + this repo's files |
 
-A scheduled GitHub Action rebuilds twice a day (05:23 and 17:23 UTC) when Hermes, the `sbx/shell` base, or this repo changed. It installs the newest Hermes on amd64 and arm64, checks signal-cli and the CLI flags the kit depends on, and **doesn't publish if the newest Hermes breaks the kit**.
+A scheduled GitHub Action checks every day (05:23 UTC) for security updates across `sbx/shell`, DHI Python/Debian/Java, and new Hermes releases. It smoke-tests amd64 and arm64 and **doesn't publish if the newest Hermes breaks the kit**.
 
 ## What it can reach
 

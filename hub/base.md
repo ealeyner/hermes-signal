@@ -15,11 +15,10 @@
 
 ## What's inside
 
-- **`docker.io/sbx/shell`**, Docker's sandbox template built on [Docker Hardened Images](https://www.docker.com/products/hardened-images/) (Debian 13; DHI is free and open source under Apache 2.0), pinned by digest at build time: `agent` user, bash, git, uv, Docker engine, CA store.
-- The kit's **admin-plane scripts** in `/opt/hermes-signal/bin`: the `hermes` launcher, `hermes-containers` (starts and firewalls the three containers), `hermes-signal` (link / allow / doctor / logs / upgrade).
-- **A Hermes seed** at `/opt/hermes-seed`: the current stable [Hermes Agent](https://hermes-agent.nousresearch.com/) release, installed with its browser. It is copied into the sandbox's `~/.hermes` volume on first create, so Hermes owns its checkout and updates itself with `hermes update`.
+- **`docker.io/sbx/shell`**, Docker's sandbox template built on [Docker Hardened Images](https://www.docker.com/products/hardened-images/) (Debian 13; DHI is free and open source under Apache 2.0), pinned by digest at build time: `agent` user, bash, git, Docker engine, CA store.
+- A **thin admin plane (<5 MB)**: `qrencode`, `python3-yaml` (for `docker/inference`), and the kit's scripts in `/opt/hermes-signal/bin` (`hermes`, `hermes-containers`, `hermes-signal`, `hermes-autoupdate`).
 
-The agent doesn't run here: Hermes, signal-cli and Chromium each run in their own container, from the images in [`mcavage/hermes-signal-runtime`](https://hub.docker.com/r/mcavage/hermes-signal-runtime).
+The agent doesn't run here (and no multi-GB Hermes seed is shipped here): Hermes (DHI Python 3.14), signal-cli (DHI Java 25) and optional Chromium (DHI Debian 13) each run in their own container from [`mcavage/hermes-signal-runtime`](https://hub.docker.com/r/mcavage/hermes-signal-runtime).
 
 ## Tags
 
@@ -30,7 +29,7 @@ The agent doesn't run here: Hermes, signal-cli and Chromium each run in their ow
 | `fp-<hash>` | Content fingerprint: Hermes release + base digests + repo files |
 | `ci-<hash>-amd64`, `ci-<hash>-arm64` | Per-architecture images behind the multi-arch tags |
 
-Images carry labels with the source commit and the Hermes release they were tested against (`io.github.mcavage.hermes-signal.tested-hermes`). Rebuilt every 12 hours by [GitHub Actions](https://github.com/mcavage/hermes-signal/actions/workflows/publish.yml), and only published after a smoke test on both architectures.
+Images carry labels with the source commit and the Hermes release they were tested against (`io.github.mcavage.hermes-signal.tested-hermes`). Checked daily by [GitHub Actions](https://github.com/mcavage/hermes-signal/actions/workflows/publish.yml) for `sbx/shell` and DHI security updates, and only published after a smoke test on both architectures.
 
 **[Source on GitHub →](https://github.com/mcavage/hermes-signal)**
 

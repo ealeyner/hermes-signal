@@ -8,13 +8,13 @@
 
 | Tag | Base | Contains | Runs as |
 |---|---|---|---|
-| `hermes` | `dhi.io/debian-base:trixie-dev` | bash, git, curl, jq, make, gcc, python3, supervisor, and the kit's scripts. Hermes itself lives in the `~/.hermes` volume and updates itself. | uid 1000 |
+| `hermes` | `dhi.io/python:3.14-debian13-dev` | Hermes Agent packaged read-only in `/opt/hermes-agent/.venv`, supervisor, bash, git, curl, jq, ripgrep, and the kit's scripts. User state lives in `~/.hermes`. | uid 1000 |
 | `signal` | `dhi.io/eclipse-temurin:25-jdk-dev` | signal-cli 0.14 (checksum-pinned) and the kit's entrypoint. Nothing else. | uid 1001 |
-| `browser` | `dhi.io/debian-base:trixie-dev` | the shared libraries Chromium needs. The Chromium binary comes from Hermes's volume, mounted read-only. | uid 1000 |
+| `browser` | `dhi.io/debian-base:trixie-dev` | Native multi-arch Chromium (on-demand CDP forwarder, Chromium's own sandbox on, none of Hermes's files). Optional via `browser=false`. | uid 1000 |
 
-Each image is built `FROM` a [Docker Hardened Images](https://www.docker.com/products/hardened-images/) base pinned by digest, and `apt` prefers Docker's hardened system packages (`+dhi` builds), falling back to Debian for packages that aren't in the hardened set (for example `supervisor`). signal-cli and the aarch64 libsignal library are checksum-pinned downloads and are not hardened.
+Each image is built `FROM` a [Docker Hardened Images](https://www.docker.com/products/hardened-images/) base pinned by digest, and `apt` prefers Docker's hardened system packages (`+dhi` builds), falling back to Debian where needed (for example `chromium`). signal-cli and the aarch64 libsignal library are checksum-pinned downloads.
 
-Tags: `hermes`, `signal`, `browser` (newest), plus `<role>-YYYYMMDD` and `<role>-fp-<hash>`. Rebuilt every 12 hours by [GitHub Actions](https://github.com/mcavage/hermes-signal/actions/workflows/publish.yml) and smoke-tested on amd64 and arm64 before publishing.
+Tags: `hermes`, `signal`, `browser` (newest), plus `<role>-YYYYMMDD` and `<role>-fp-<hash>`. Checked daily by [GitHub Actions](https://github.com/mcavage/hermes-signal/actions/workflows/publish.yml) for security updates and new Hermes releases, and smoke-tested on amd64 and arm64 before publishing.
 
 **[Source on GitHub →](https://github.com/mcavage/hermes-signal)**
 

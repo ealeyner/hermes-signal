@@ -10,8 +10,8 @@
 #   hermes-signal doctor                             end-to-end checks, incl. the lockdown
 #   hermes-signal logs [signal|gateway|browser|bootstrap|autoupdate]
 #   hermes-signal restart [signal|gateway|browser|autoupdate|all]
-#   hermes-signal update                             update Hermes now (suspends services during update)
-#   hermes-signal upgrade                            pull the newest published images and recreate the containers
+#   hermes-signal update                             check for newer DHI images now (upgrades containers + checks root image)
+#   hermes-signal upgrade                            force-pull newest container images and recreate containers
 #   hermes-signal backup [archive.tar.gz]            snapshot Hermes state + Signal keys (~10-15 MB, excludes caches)
 #   hermes-signal restore <archive.tar.gz>           restore a backup into this sandbox
 #   hermes-signal save                               save compact Hermes state onto /var/lib/hermes-signal cloud volume
@@ -99,6 +99,11 @@ cmd_status() {
   echo
   if api_check; then echo "signal-cli daemon: healthy at $API"
   else echo "signal-cli daemon: not answering at $API"; fi
+  if [ -s "$HS_ROOT_UPDATE_FILE" ]; then
+    echo
+    echo "NOTICE: newer root sandbox image available: $(cat "$HS_ROOT_UPDATE_FILE")"
+    echo "        Recreate the sandbox to apply root sbx/shell DHI updates."
+  fi
 }
 
 check() { if eval "$2" >/dev/null 2>&1; then printf '  ok    %s\n' "$1"; else printf '  FAIL  %s\n        → %s\n' "$1" "$3"; fi; }
@@ -108,8 +113,11 @@ cmd_doctor() {
   acct="$(sig_account)"; H="docker exec $HS_HERMES_CTR"; S="docker exec $HS_SIGNAL_CTR"
   echo "Containers"
   /opt/hermes-signal/bin/hermes-containers check | sed 's/^/ /'
+  if ! browser_enabled; then
+    echo "        browser: disabled (kit arg browser=false)"
+  fi
   echo "Hermes"
-  check "Hermes installed in the volume" "$H test -x $HERMES_REAL_BIN" "docker logs $HS_HERMES_CTR"
+  check "Hermes packaged in DHI container" "$H test -x $HERMES_REAL_BIN" "docker logs $HS_HERMES_CTR"
   echo "        $($H "$HERMES_REAL_BIN" --version 2>/dev/null | head -n1)"
   check "gateway RUNNING" "gwctl status hermes-gateway | grep -q RUNNING" "hermes-signal logs gateway (exit 78 = no platform configured yet)"
   gpid="$(gwctl pid hermes-gateway 2>/dev/null)"
@@ -119,11 +127,14 @@ cmd_doctor() {
   if [[ "$apid" =~ ^[0-9]+$ ]] && kill -0 "$apid" 2>/dev/null; then
     local nx tz="${HERMES_KIT_AUTOUPDATE_TZ:-America/Los_Angeles}"
     nx="$(cat "$HS_AUTOUPDATE_DIR/next" 2>/dev/null || true)"
-    [[ "$nx" =~ ^[0-9]+$ ]] && echo "        auto-update (01:00 PT): on, next attempt $(TZ="$tz" date -d "@$nx" '+%Y-%m-%d %H:%M %Z' 2>/dev/null || echo "epoch $nx")"
+    [[ "$nx" =~ ^[0-9]+$ ]] && echo "        auto-update (01:00 PT): on, next check $(TZ="$tz" date -d "@$nx" '+%Y-%m-%d %H:%M %Z' 2>/dev/null || echo "epoch $nx")"
   else
     echo "        auto-update (01:00 PT): off (kit arg autoUpdate=false, or daemon not running)"
   fi
-  check "TLS to github.com through the proxy (update path)" "$H curl -fsS -o /dev/null --max-time 10 https://api.github.com" "check the kit network policy"
+  if [ -s "$HS_ROOT_UPDATE_FILE" ]; then
+    echo "        root image update available: $(cat "$HS_ROOT_UPDATE_FILE") (recreate sandbox to apply)"
+  fi
+  check "TLS to github.com through the proxy" "$H curl -fsS -o /dev/null --max-time 10 https://api.github.com" "check the kit network policy"
   echo "Signal"
   local smode; smode="$(docker exec "$HS_SIGNAL_CTR" printenv HS_SIGNAL_MODE 2>/dev/null || echo note-to-self)"
   echo "        mode: $smode"
@@ -139,7 +150,9 @@ cmd_logs() {
   local d="$HERMES_HOME/logs"
   case "${1:-gateway}" in
     signal)     exec docker logs --tail 100 -f "$HS_SIGNAL_CTR" ;;
-    browser)    exec docker logs --tail 100 -f "$HS_BROWSER_CTR" ;;
+    browser)
+      browser_enabled || die "browser container is disabled (kit arg browser=false)"
+      exec docker logs --tail 100 -f "$HS_BROWSER_CTR" ;;
     gateway)    tail -n 100 -F "$d/supervisor/gateway.log" ;;
     bootstrap)  tail -n 100 -F "$d/kit-bootstrap.log" ;;
     autoupdate) tail -n 100 -F "$HS_AUTOUPDATE_DIR/autoupdate.log" ;;
@@ -151,7 +164,9 @@ cmd_restart() {
   ensure_services
   case "${1:-all}" in
     signal)     docker restart "$HS_SIGNAL_CTR" >/dev/null ;;
-    browser)    docker restart "$HS_BROWSER_CTR" >/dev/null ;;
+    browser)
+      browser_enabled || die "browser container is disabled (kit arg browser=false)"
+      docker restart "$HS_BROWSER_CTR" >/dev/null ;;
     gateway)    gwctl restart hermes-gateway ;;
     autoupdate)
       if [ -f "$HS_AUTOUPDATE_PID" ]; then
@@ -160,7 +175,13 @@ cmd_restart() {
       fi
       setsid -f /opt/hermes-signal/bin/hermes-autoupdate daemon >/dev/null 2>&1 </dev/null
       echo "hermes-autoupdate restarted" ;;
-    all)        docker restart "$HS_SIGNAL_CTR" "$HS_BROWSER_CTR" >/dev/null; gwctl restart hermes-gateway ;;
+    all)
+      if browser_enabled; then
+        docker restart "$HS_SIGNAL_CTR" "$HS_BROWSER_CTR" >/dev/null
+      else
+        docker restart "$HS_SIGNAL_CTR" >/dev/null
+      fi
+      gwctl restart hermes-gateway ;;
     *) die "restart: signal|gateway|browser|autoupdate|all" ;;
   esac
 }
@@ -321,8 +342,6 @@ cmd_restore() {
           "$HERMES_HOME"/projects.db-wal "$HERMES_HOME"/projects.db-shm
     tar -xzf "$stage/hermes.tar.gz" -C "$HERMES_HOME" --no-same-owner \
       || { cleanup_restore; die "failed to restore $HERMES_HOME"; }
-    as_root install -d -m 0755 "$(dirname "$HS_DIRTY_MARKER")"
-    as_root install -m 0644 /dev/null "$HS_DIRTY_MARKER"
   fi
 
   if [ -f "$stage/signal.tar.gz" ]; then

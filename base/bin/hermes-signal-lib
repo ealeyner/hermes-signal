@@ -6,7 +6,6 @@ HERMES_ENV_FILE="$HERMES_HOME/.env"
 # signal-cli's data directory: only meaningful inside the signal container.
 # (Not named SIGNAL_CLI_CONFIG: signal-cli itself reads that for its settings file.)
 HS_SIGNAL_DATA="${HS_SIGNAL_DATA:-/data/signal-cli}"
-# Debian supervisor imports pkg_resources and warns on every invocation.
 export PYTHONWARNINGS="${PYTHONWARNINGS:+$PYTHONWARNINGS,}ignore::UserWarning"
 SUPERVISOR_CONF=/etc/hermes-signal/supervisord-hermes.conf
 
@@ -23,23 +22,42 @@ HS_SIGNAL_CTR=hs-signal
 HS_HERMES_CTR=hs-hermes
 HS_BROWSER_CTR=hs-browser
 HS_BROWSER_IP=172.30.0.12
-# Set once the agent has been able to write ~/.hermes: from then on the admin
-# plane runs nothing from it. On the sandbox's own disk, so it goes with the box.
-HS_DIRTY_MARKER=/var/lib/hermes-signal/containers-started
-# Admin-plane auto-update state/log (outside ~/.hermes so the agent can't tamper).
-HS_AUTOUPDATE_DIR=/var/lib/hermes-signal/autoupdate
+
+# Local sandbox-only state (always on the sandbox's own disk, never on the
+# 89 MB /var/lib/hermes-signal cloud volume shared across recreates).
+HS_LOCAL_STATE_DIR=/var/lib/hermes-signal-state
+HS_AUTOUPDATE_DIR=/var/lib/hermes-signal-state/autoupdate
 HS_AUTOUPDATE_PID=/tmp/hermes-autoupdate.pid
 HS_AUTOUPDATE_LOCK=/tmp/hermes-autoupdate.lock
+HS_ROOT_UPDATE_FILE=/var/lib/hermes-signal-state/root-update-available
+HS_ROOT_NOTIFIED_FILE=/var/lib/hermes-signal-state/root-update-notified
+HS_BROWSER_STATE_FILE=/var/lib/hermes-signal-state/browser-enabled
+
 # Compact Hermes user-state archive stored on the 89 MB cloud volume when
-# mounted at /var/lib/hermes-signal (excludes the 3.6+ GB seed/caches).
+# mounted at /var/lib/hermes-signal.
 HS_PERSIST_DIR=/var/lib/hermes-signal
 HS_PERSIST_STATE=/var/lib/hermes-signal/hermes-state.tar.gz
-# Stable path inside the volume, written by Hermes's installer and kept by
-# `hermes update`. ~/.local/bin/hermes is a two-line wrapper around it.
-HERMES_REAL_BIN="$HERMES_HOME/hermes-agent/.hermes/bin/hermes"
+
+# Immutable Hermes CLI inside hs-hermes (built on DHI Python 3.14).
+HERMES_REAL_BIN=/opt/hermes-agent/.venv/bin/hermes
 
 host_mem_mb() { awk '/^MemTotal:/ { printf "%d\n", $2 / 1024; exit }' /proc/meminfo 2>/dev/null || echo 4096; }
 persist_vol_mounted() { awk -v p="$HS_PERSIST_DIR" '$5 == p {f=1} END {exit !f}' /proc/self/mountinfo 2>/dev/null; }
+
+# Whether the optional Chromium browser container is enabled (default: true).
+# Reads HERMES_KIT_BROWSER from the env first, falling back to the persisted
+# setting recorded at sandbox startup (so interactive admin commands like
+# `hermes-signal upgrade` and `hermes-autoupdate` match the kit arg).
+browser_enabled() {
+  local val="${HERMES_KIT_BROWSER:-}"
+  if [ -z "$val" ] && [ -r "$HS_BROWSER_STATE_FILE" ]; then
+    val="$(cat "$HS_BROWSER_STATE_FILE" 2>/dev/null || true)"
+  fi
+  case "${val:-true}" in
+    false|0|no|off) return 1 ;;
+    *) return 0 ;;
+  esac
+}
 
 # Value of KEY from the process env, falling back to $HERMES_HOME/.env.
 env_get() {

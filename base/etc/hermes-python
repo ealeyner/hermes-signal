@@ -1,38 +1,11 @@
 #!/bin/sh
-# Python with Hermes's own libraries (hermes_yaml needs ruamel, which lives in
-# Hermes's package-manager environment, not in the system Python).
+# Python for docker/inference's Hermes adapter (/usr/share/docker-managed/adapters/hermes.py),
+# which looks for /opt/hermes-agent/app/.venv/bin/python before falling back to python3.
 #
-# docker/inference's Hermes adapter looks for exactly this path
-# (/opt/hermes-agent/app/.venv/bin/python) before anything else. Hermes here
-# lives in the ~/.hermes volume and its environment directory changes with every
-# `hermes update`, so resolve the newest one at run time.
-# Once the hermes container has ever started (or a volume kept from an earlier
-# sandbox is found), the agent has been able to write ~/.hermes, so the sandbox
-# (admin plane, owner of the docker socket) must not execute anything from it:
-# run this inside the container instead. Before that the volume is the pristine
-# seed, safe to use directly (the install-phase hook); the lock makes that
-# decision atomic with the container's creation.
-if [ "${HERMES_SIGNAL_ROLE:-sandbox}" = sandbox ]; then
-  exec 9>/tmp/hermes-containers.lock
-  flock 9
-  if [ -e /var/lib/hermes-signal/containers-started ]; then
-    exec 9>&-
-    envargs=""
-    for v in $(env | sed -n 's/^\(DOCKER_MANAGED_[A-Za-z0-9_]*\)=.*/\1/p'); do envargs="$envargs -e $v"; done
-    i=0
-    while [ "$i" -lt 150 ]; do
-      if [ "$(docker inspect -f '{{.State.Running}}' hs-hermes 2>/dev/null)" = true ]; then
-        # shellcheck disable=SC2086
-        exec docker exec -i $envargs hs-hermes /opt/hermes-agent/app/.venv/bin/python "$@"
-      fi
-      i=$((i + 1)); sleep 2
-    done
-    echo "hermes-python: the hermes container is not running; refusing to run volume code outside it" >&2
-    exit 1
-  fi
-  # pristine volume: fall through with the lock held (fd 9 survives exec)
+# The workload image ships system python3 + python3-yaml (which adapters/hermes.py
+# accepts directly via its `import yaml` fallback), so the admin plane never
+# executes anything from ~/.hermes and never blocks on hs-hermes during install.
+if [ -x /opt/hermes-agent/.venv/bin/python ]; then
+  exec /opt/hermes-agent/.venv/bin/python "$@"
 fi
-home="${HERMES_HOME:-$HOME/.hermes}"
-py="$(ls -tdL "$home"/installs/*/environments/*/venv/bin/python3 2>/dev/null | head -n 1)"
-[ -n "$py" ] || { echo "hermes-python: no Hermes environment under $home/installs yet" >&2; exit 1; }
-PYTHONPATH="$home/hermes-agent${PYTHONPATH:+:$PYTHONPATH}" exec "$py" "$@"
+exec /usr/bin/python3 "$@"

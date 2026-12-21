@@ -1,33 +1,76 @@
 # syntax=docker/dockerfile:1
 #
-# The Hermes container: a Docker Hardened Images Debian base + the tools an agent
-# with a terminal reasonably needs (hardened packages where Docker builds them;
-# supervisor isn't in the hardened set yet and comes from Debian). Hermes itself
-# is not in the image: it lives in the ~/.hermes volume, which the sandbox seeds,
-# and updates itself. Runs as uid 1000 with a read-only root.
-ARG BASE=dhi.io/debian-base:trixie-dev
+# The Hermes container: Docker Hardened Images Python 3.14 (Debian 13) + Hermes
+# Agent installed in a read-only virtualenv at /opt/hermes-agent/.venv + the
+# tools an agent with a terminal reasonably needs. Runs as uid 1000 with a
+# read-only rootfs: user state (config, .env, skills, memories, cron, DBs) lives
+# in ~/.hermes; Hermes itself is immutable and updated via `hermes-signal upgrade`
+# (automatically every day at 01:00 PT).
+ARG BASE=dhi.io/python:3.14-debian13-dev
 FROM ${BASE}
 USER root
+
 RUN apt-get update && apt-get install -y --no-install-recommends \
-      bash ca-certificates curl git jq unzip xz-utils procps less \
-      make gcc libc6-dev python3 supervisor libatomic1 \
+      bash ca-certificates curl git gzip jq unzip xz-utils procps less \
+      libatomic1 ripgrep \
  && rm -rf /var/lib/apt/lists/* \
+ && mkdir -p /usr/local/bin \
  && echo 'agent:x:1000:1000::/home/agent:/bin/bash' >> /etc/passwd \
  && echo 'agent:x:1000:' >> /etc/group \
  && install -d -o 1000 -g 1000 /home/agent /home/agent/.hermes /home/agent/workspace /home/agent/.cache /home/agent/.config /home/agent/.local \
  && chmod 1777 /tmp
 
-COPY --chmod=0755 bin/hermes bin/hermes-container-entry bin/hermes-gateway-run \
-     bin/hermes-bootstrap bin/hermes-skills-sync bin/hermes-signal-lib /opt/hermes-signal/bin/
-COPY etc/supervisord-hermes.conf etc/profile.sh /etc/hermes-signal/
-# Where docker/inference's Hermes adapter looks for Hermes's Python (see the file).
-COPY --chmod=0755 etc/hermes-python /opt/hermes-agent/app/.venv/bin/python
+# Install Hermes Agent on DHI Python 3.14. All [all] deps resolve from prebuilt
+# Python 3.14 wheels (no gcc/make needed in the runtime image). Supervisor is
+# installed in the same venv so apt never pulls in a second Debian Python 3.13.
+ARG HERMES_RELEASE=v1.0.8
+ARG HERMES_COMMIT=
+RUN set -eux; \
+    mkdir -p /opt/hermes-agent/app; \
+    if [ -n "${HERMES_RELEASE}" ]; then \
+      url="https://github.com/NousResearch/hermes-agent/archive/refs/tags/${HERMES_RELEASE}.tar.gz"; \
+      commit="${HERMES_COMMIT:-$(git ls-remote --tags https://github.com/NousResearch/hermes-agent.git "refs/tags/${HERMES_RELEASE}^{}" "refs/tags/${HERMES_RELEASE}" | awk 'NR==1{c=$1} /\^\{\}$/{c=$1} END{print c}')}"; \
+    else \
+      url="https://github.com/NousResearch/hermes-agent/archive/refs/heads/main.tar.gz"; \
+      commit="${HERMES_COMMIT:-$(git ls-remote https://github.com/NousResearch/hermes-agent.git refs/heads/main | awk '{print $1}')}"; \
+    fi; \
+    curl -fsSL --retry 3 "$url" | tar -xz -C /opt/hermes-agent/app --strip-components=1; \
+    python3.14 -m venv /opt/hermes-agent/.venv; \
+    /opt/hermes-agent/.venv/bin/pip install --no-cache-dir -e "/opt/hermes-agent/app[all]"; \
+    /opt/hermes-agent/.venv/bin/pip install --no-cache-dir supervisor; \
+    ln -sf /opt/hermes-agent/.venv/bin/supervisord /usr/local/bin/supervisord; \
+    ln -sf /opt/hermes-agent/.venv/bin/supervisorctl /usr/local/bin/supervisorctl; \
+    if [ -f /opt/hermes-agent/app/scripts/write_install_stamp.py ] && [ -n "${HERMES_RELEASE}" ] && [ -n "${commit}" ]; then \
+      python3.14 /opt/hermes-agent/app/scripts/write_install_stamp.py \
+        --output /opt/hermes-agent/app/install-stamp.json \
+        --commit "${commit}" \
+        --base-version "${HERMES_RELEASE#v}" --distance 0 \
+        --source ci --distribution docker --update-mechanism external; \
+    else \
+      printf '{"schemaVersion":2,"commit":"%s","distribution":"docker","source":"fallback","updateMechanism":"external"}\n' \
+        "${commit:-0000000000000000000000000000000000000000}" \
+        > /opt/hermes-agent/app/install-stamp.json; \
+    fi; \
+    printf 'docker\n' > /opt/hermes-agent/app/.install_method; \
+    rm -rf /opt/hermes-agent/app/tests /opt/hermes-agent/app/tests-js \
+           /opt/hermes-agent/app/evals /opt/hermes-agent/app/website \
+           /opt/hermes-agent/app/apps /opt/hermes-agent/app/ui-tui \
+           /opt/hermes-agent/app/web /opt/hermes-agent/app/.github \
+           /opt/hermes-agent/app/nix /opt/hermes-agent/app/contributors \
+           /root/.cache /tmp/* /tmp/.[!.]*; \
+    supervisord --version; \
+    /opt/hermes-agent/.venv/bin/hermes --version
 
-# uv's Python and Node don't read the system CA store the way curl does; point
-# everything at the bundle the sandbox mounts its proxy CA into.
+COPY --chmod=0755 bin/hermes bin/hermes-container-entry bin/hermes-gateway-run \
+     bin/hermes-skills-sync bin/hermes-signal-lib /opt/hermes-signal/bin/
+COPY etc/supervisord-hermes.conf etc/profile.sh /etc/hermes-signal/
+
 ENV HERMES_SIGNAL_ROLE=hermes-container \
     HERMES_HOME=/home/agent/.hermes \
-    PATH=/opt/hermes-signal/bin:/home/agent/.local/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin \
+    HERMES_PYTHON=/opt/hermes-agent/.venv/bin/python \
+    PYTHONUNBUFFERED=1 \
+    PYTHONDONTWRITEBYTECODE=1 \
+    PATH=/opt/hermes-signal/bin:/opt/hermes-agent/.venv/bin:/home/agent/.local/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin \
     SIGNAL_HTTP_URL=http://signal:8080 \
     SSL_CERT_FILE=/etc/ssl/certs/ca-certificates.crt \
     REQUESTS_CA_BUNDLE=/etc/ssl/certs/ca-certificates.crt \

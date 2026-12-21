@@ -3,9 +3,8 @@
 #  * In the sandbox (admin plane) it attaches your terminal to the Hermes
 #    container; it never executes anything from the agent's volume.
 #  * Inside the Hermes container it routes `hermes gateway start|stop|restart|status`
-#    to supervisord (no systemd here; a second hand-started gateway would fight the
-#    supervised one for the platform lock) and otherwise runs the real,
-#    self-updating Hermes from the ~/.hermes volume.
+#    to supervisord, explains that updates come from `hermes-signal upgrade`, and
+#    otherwise execs the immutable DHI-built Hermes at /opt/hermes-agent/.venv/bin/hermes.
 set -uo pipefail
 . /opt/hermes-signal/bin/hermes-signal-lib
 
@@ -14,7 +13,7 @@ if [ "$HS_ROLE" = sandbox ]; then
 fi
 
 if ! hermes_installed; then
-  echo "Hermes isn't installed in $HERMES_HOME yet (log: $HERMES_HOME/logs/kit-bootstrap.log)." >&2
+  echo "Hermes binary missing at $HERMES_REAL_BIN (image issue; run hermes-signal upgrade from the sandbox admin shell)." >&2
   exit 1
 fi
 
@@ -27,6 +26,13 @@ if [ "${1:-}" = "gateway" ]; then
       echo "Use: hermes gateway start|stop|restart|status"
       exit 0 ;;
   esac
+fi
+
+if [ "${1:-}" = "update" ]; then
+  echo "Hermes is packaged on Docker Hardened Images here (read-only /opt/hermes-agent)."
+  echo "Updates run automatically every day at 01:00 PT via hermes-autoupdate."
+  echo "To update now, run from the sandbox admin shell: hermes-signal update"
+  exit 0
 fi
 
 exec "$HERMES_REAL_BIN" "$@"

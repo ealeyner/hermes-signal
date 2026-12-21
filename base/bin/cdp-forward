@@ -29,6 +29,7 @@ dst_ip = sys.argv[3]
 dst_port = int(sys.argv[4])
 
 MANAGED = os.environ.get("HS_BROWSER_MANAGED", "0") == "1"
+BROWSER_BIN = os.environ.get("HS_BROWSER_BIN", "").strip()
 TOOLS = os.environ.get("HS_BROWSER_TOOLS", "/opt/hermes-tools")
 PROFILE = os.environ.get("HS_BROWSER_PROFILE", "/tmp/profile")
 IDLE_SECS = max(30, int(os.environ.get("HS_BROWSER_IDLE_SECS", "300")))
@@ -50,6 +51,11 @@ def _natural_key(path: str):
 
 
 def newest_chrome() -> str | None:
+    if BROWSER_BIN and os.access(BROWSER_BIN, os.X_OK):
+        return BROWSER_BIN
+    for candidate in ("/usr/bin/chromium", "/usr/bin/chromium-browser"):
+        if os.access(candidate, os.X_OK):
+            return candidate
     dirs = sorted(glob.glob(os.path.join(TOOLS, "chromium-*")), key=_natural_key)
     if not dirs:
         return None

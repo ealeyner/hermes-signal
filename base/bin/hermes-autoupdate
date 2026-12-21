@@ -1,16 +1,20 @@
 #!/bin/bash
-# Admin-plane auto-updater: runs `hermes update --yes` daily at 01:00 Pacific
-# (configurable via HERMES_KIT_AUTOUPDATE_TZ / HERMES_KIT_AUTOUPDATE_HOUR).
+# Admin-plane auto-updater: runs daily at 01:00 Pacific (configurable via
+# HERMES_KIT_AUTOUPDATE_TZ / HERMES_KIT_AUTOUPDATE_HOUR).
 #
-# Runs on the sandbox host (never inside hs-hermes), while respecting the
-# isolation boundary: it never executes anything from ~/.hermes directly; every
-# Hermes command runs via `docker exec hs-hermes`. Because it owns the Docker
-# socket, it can suspend hs-browser, hs-signal, and hermes-gateway during the
-# brief maintenance window so `hermes update` has nearly the entire 2 GB VM to
-# itself and never OOMs.
+# What it does every day:
+#   1. Checks Docker Hub (lightweight 2 KB manifest HEAD through the sandbox
+#      proxy) for newer DHI-built container images (hermes, signal, and browser
+#      when enabled). If any digest moved forward, flushes state to the cloud
+#      volume (if mounted) and runs `hermes-containers upgrade` to pull and
+#      recreate the containers with all user state intact.
+#   2. Checks whether the root workload image (WORKLOAD_IMAGE / sbx/shell DHI
+#      base) has moved forward. If so, records the pending update for
+#      `hermes-signal status`/`doctor` and messages the operator on Signal once
+#      per new root digest so they can recreate the sandbox cleanly.
 #
 #   hermes-autoupdate [daemon]   run the daily 01:00 PT scheduler (single instance)
-#   hermes-autoupdate --now      run one suspend -> update -> resume cycle right now
+#   hermes-autoupdate --now      run one check -> upgrade -> root-check cycle right now
 #   hermes-autoupdate --next     print the next scheduled maintenance window
 set -uo pipefail
 . /opt/hermes-signal/bin/hermes-signal-lib
@@ -21,11 +25,12 @@ HOUR="${HERMES_KIT_AUTOUPDATE_HOUR:-1}"
 RETRY_SECS=3600
 MAX_RETRIES=2
 MAX_LOG_BYTES=5242880
+IMAGES_FILE="${HS_IMAGES_FILE:-/etc/hermes-signal/images}"
 
 die() { echo "hermes-autoupdate: $*" >&2; exit 1; }
 as_root() { if [ "$(id -u)" = 0 ]; then "$@"; else sudo -n "$@"; fi; }
 ctr_running() { [ "$(docker inspect -f '{{.State.Running}}' "$1" 2>/dev/null)" = true ]; }
-gwctl() { docker exec "$HS_HERMES_CTR" supervisorctl -c "$SUPERVISOR_CONF" "$@"; }
+image_ref() { sed -n "s/^$(echo "$1" | tr '[:lower:]' '[:upper:]')_IMAGE=//p" "$IMAGES_FILE" 2>/dev/null | head -n 1; }
 
 next_window() {
   local now today tomorrow hh target
@@ -55,7 +60,7 @@ fi
 
 init_state_dir() {
   if [ ! -d "$HS_AUTOUPDATE_DIR" ] || [ ! -w "$HS_AUTOUPDATE_DIR" ]; then
-    as_root install -d -m 0755 "$(dirname "$HS_AUTOUPDATE_DIR")" 2>/dev/null || true
+    as_root install -d -m 0755 "$HS_LOCAL_STATE_DIR" 2>/dev/null || true
     as_root install -d -o "$(id -u)" -g "$(id -g)" -m 0700 "$HS_AUTOUPDATE_DIR" 2>/dev/null \
       || mkdir -p "$HS_AUTOUPDATE_DIR" 2>/dev/null \
       || HS_AUTOUPDATE_DIR="/tmp/hermes-autoupdate"
@@ -89,104 +94,143 @@ log_stream() {
   fi
 }
 
+# Fetch the current Docker Hub multi-arch manifest digest for <repo> <tag>
+# using curl (honors HTTPS_PROXY / SSL_CERT_FILE). Returns e.g. sha256:...
+remote_digest() {
+  local repo="$1" tag="$2" r tok
+  r="${repo#docker.io/}"
+  [[ "$r" == */* ]] || r="library/$r"
+  tok="$(curl -fsSL --max-time 15 \
+    "https://auth.docker.io/token?service=registry.docker.io&scope=repository:${r}:pull" 2>/dev/null \
+    | python3 -c 'import json, sys; print(json.load(sys.stdin).get("token", ""))' 2>/dev/null)" || return 1
+  [ -n "$tok" ] || return 1
+  curl -fsSI --max-time 15 \
+    -H "Authorization: Bearer $tok" \
+    -H "Accept: application/vnd.oci.image.index.v1+json, application/vnd.docker.distribution.manifest.list.v2+json, application/vnd.oci.image.manifest.v1+json, application/vnd.docker.distribution.manifest.v2+json" \
+    "https://registry-1.docker.io/v2/${r}/manifests/${tag}" 2>/dev/null \
+    | awk 'tolower($1) == "docker-content-digest:" { gsub("\r", "", $2); print $2; exit }'
+}
+
+digest_of_ref() {
+  case "$1" in
+    *@sha256:*) printf '%s' "${1#*@}" ;;
+    *) printf '' ;;
+  esac
+}
+
+repo_of_ref() {
+  local r="${1%%@*}"
+  printf '%s' "${r%:*}"
+}
+
+# Send a short operational notice to the operator on Signal via hs-signal's
+# loopback JSON-RPC endpoint (works in both note-to-self and all modes).
+notify_operator_signal() {
+  local msg="$1" acct mode target payload resp
+  ctr_running "$HS_SIGNAL_CTR" || return 1
+  acct="$(docker exec "$HS_SIGNAL_CTR" /opt/hermes-signal/bin/signal-container-account 2>/dev/null || true)"
+  [ -n "$acct" ] || return 1
+  mode="$(docker exec "$HS_SIGNAL_CTR" printenv HS_SIGNAL_MODE 2>/dev/null || echo note-to-self)"
+  target="$acct"
+  if [ "$mode" = "all" ]; then
+    local first_allowed
+    first_allowed="$(env_get SIGNAL_ALLOWED_USERS | cut -d',' -f1 | tr -d '[:space:]')"
+    [[ "$first_allowed" =~ ^\+[1-9][0-9]{6,14}$ ]] && target="$first_allowed"
+  fi
+  payload="$(python3 -c 'import json, sys; print(json.dumps({"jsonrpc":"2.0","method":"send","id":1,"params":{"account":sys.argv[1],"recipient":[sys.argv[2]],"message":sys.argv[3]}}))' "$acct" "$target" "$msg" 2>/dev/null)" || return 1
+  resp="$(docker exec -i "$HS_SIGNAL_CTR" curl -fsS --noproxy '*' --max-time 15 \
+    -H 'Content-Type: application/json' -d "$payload" \
+    http://127.0.0.1:8081/api/v1/rpc 2>/dev/null)" || return 1
+  if grep -q '"error"' <<<"$resp"; then
+    return 1
+  fi
+  return 0
+}
+
+check_root_workload_update() {
+  local wref cur_d repo new_d notified msg
+  wref="$(image_ref workload)"
+  [ -n "$wref" ] || return 0
+  cur_d="$(digest_of_ref "$wref")"
+  repo="$(repo_of_ref "$wref")"
+  [ -n "$cur_d" ] && [ -n "$repo" ] || return 0
+  new_d="$(remote_digest "$repo" latest 2>/dev/null || true)"
+  [ -n "$new_d" ] || { log "root image check skipped (could not query $repo:latest)"; return 0; }
+  if [ "$new_d" = "$cur_d" ]; then
+    as_root rm -f "$HS_ROOT_UPDATE_FILE" 2>/dev/null || true
+    log "root workload image is up to date (${cur_d:0:19})"
+    return 0
+  fi
+
+  log "root workload image moved forward: ${cur_d:0:19} -> ${new_d:0:19}"
+  as_root install -d -m 0755 "$HS_LOCAL_STATE_DIR" 2>/dev/null || true
+  printf '%s -> %s (detected %s)\n' "$cur_d" "$new_d" "$(date -u +%FT%TZ)" \
+    | as_root tee "$HS_ROOT_UPDATE_FILE" >/dev/null 2>&1 || true
+
+  notified="$(cat "$HS_ROOT_NOTIFIED_FILE" 2>/dev/null || true)"
+  if [ "$notified" = "$new_d" ]; then
+    return 0
+  fi
+
+  persist_vol_mounted && /opt/hermes-signal/bin/hermes-signal save --quiet 2>/dev/null || true
+  msg="[hermes-signal] A newer root sandbox image (sbx/shell DHI base) is available (${cur_d:7:12} -> ${new_d:7:12}).
+Your container images (Hermes, Signal, Browser) auto-update in place, but updating the root VM requires recreating the sandbox:
+  sbx --cloud stop <name> && sbx --cloud rm <name> && sbx --cloud run ...
+(State has been saved to /var/lib/hermes-signal if a cloud volume is attached.)"
+  if notify_operator_signal "$msg"; then
+    printf '%s\n' "$new_d" | as_root tee "$HS_ROOT_NOTIFIED_FILE" >/dev/null 2>&1 || true
+    log "notified operator on Signal about root image update (${new_d:0:19})"
+  else
+    log "root image update pending (Signal not linked or unavailable; will notify once linked)"
+  fi
+}
+
 run_update() {
   rotate_log
   if ! docker info >/dev/null 2>&1; then
     log "Docker engine not reachable; skipping"
     return 1
   fi
-  if ! ctr_running "$HS_HERMES_CTR"; then
-    log "hs-hermes is not running; skipping"
-    return 1
-  fi
-  if ! docker exec "$HS_HERMES_CTR" test -x "$HERMES_REAL_BIN" >/dev/null 2>&1; then
-    log "Hermes not installed yet; skipping"
-    return 1
-  fi
 
-  # Cheap pre-check while services stay up: avoid suspending anything on days
-  # with no new Hermes release.
-  local check_out check_rc
-  check_out="$(docker exec "$HS_HERMES_CTR" "$HERMES_REAL_BIN" update --check </dev/null 2>&1)"
-  check_rc=$?
-  if [ "$check_rc" -ne 0 ]; then
-    log "update --check failed (exit $check_rc)"
-    printf '%s\n' "$check_out" | log_stream
-    return 1
-  fi
-  if grep -qE 'Up to date with the latest release|No newer release:|Holding at this build:' <<<"$check_out"; then
-    log "already up to date ($(printf '%s\n' "$check_out" | grep -E '✓|Holding' | head -n1))"
-    return 0
-  fi
+  local roles=(hermes signal) role ref repo cur_d new_d changed=()
+  browser_enabled && roles+=(browser)
 
-  log "update available; acquiring container lock and suspending services"
-  # Serialize with `hermes-containers up/ensure` so an attaching session waits
-  # cleanly instead of restarting hs-signal/hs-browser mid-update.
-  exec 8>/tmp/hermes-containers-up.lock
-  flock 8
-
-  local was_browser=0 was_signal=0 was_gateway=0 orig_mem=0 raised=0 resumed=0 rc=0
-  ctr_running "$HS_BROWSER_CTR" && was_browser=1
-  ctr_running "$HS_SIGNAL_CTR" && was_signal=1
-  gwctl status hermes-gateway 2>/dev/null | grep -q RUNNING && was_gateway=1
-  orig_mem="$(docker inspect -f '{{.HostConfig.Memory}}' "$HS_HERMES_CTR" 2>/dev/null || echo 0)"
-  [[ "$orig_mem" =~ ^[0-9]+$ ]] || orig_mem=0
-
-  resume_all() {
-    [ "$resumed" = 1 ] && return 0
-    resumed=1
-    log "resuming services"
-    if [ "$raised" = 1 ] && [ "$orig_mem" -gt 0 ]; then
-      docker update --memory "$orig_mem" "$HS_HERMES_CTR" >/dev/null 2>&1 || true
+  for role in "${roles[@]}"; do
+    ref="$(image_ref "$role")"
+    if [ -z "$ref" ]; then
+      log "no image ref for $role in $IMAGES_FILE; skipping"
+      return 1
     fi
-    [ "$was_signal" = 1 ] && docker start "$HS_SIGNAL_CTR" >/dev/null 2>&1 || true
-    [ "$was_browser" = 1 ] && docker start "$HS_BROWSER_CTR" >/dev/null 2>&1 || true
-    if [ "$was_gateway" = 1 ]; then
-      gwctl start hermes-gateway >/dev/null 2>&1 || true
+    repo="$(repo_of_ref "$ref")"
+    cur_d="$(digest_of_ref "$ref")"
+    new_d="$(remote_digest "$repo" "$role" 2>/dev/null || true)"
+    if [ -z "$new_d" ]; then
+      log "could not query remote digest for $repo:$role; will retry"
+      return 1
     fi
-    exec 8>&- 2>/dev/null || true
-  }
-  trap 'resume_all; exit 130' INT TERM
-
-  [ "$was_browser" = 1 ] && docker stop -t 10 "$HS_BROWSER_CTR" >/dev/null 2>&1 || true
-  [ "$was_signal" = 1 ] && docker stop -t 15 "$HS_SIGNAL_CTR" >/dev/null 2>&1 || true
-  [ "$was_gateway" = 1 ] && gwctl stop hermes-gateway >/dev/null 2>&1 || true
-
-  # Snapshot compact Hermes state onto the cloud volume while gateway is cleanly stopped.
-  persist_vol_mounted && /opt/hermes-signal/bin/hermes-signal save --quiet 2>/dev/null || true
-
-  local mem_mb update_mb
-  mem_mb="$(host_mem_mb)"
-  update_mb=$(( mem_mb > 512 ? mem_mb - 256 : mem_mb ))
-  if [ "$orig_mem" -gt 0 ] && [ $(( update_mb * 1048576 )) -gt "$orig_mem" ]; then
-    if docker update --memory "${update_mb}m" "$HS_HERMES_CTR" >/dev/null 2>&1; then
-      raised=1
+    if [ "$new_d" != "$cur_d" ]; then
+      changed+=("$role:${cur_d:7:12}->${new_d:7:12}")
     fi
-  fi
+  done
 
-  log "running: hermes update --yes --no-gateway-restart"
-  docker exec \
-    -e HERMES_WEB_BUILD_LIGHT=1 \
-    -e RAYON_NUM_THREADS=1 \
-    -e NODE_OPTIONS="--max-old-space-size=768" \
-    "$HS_HERMES_CTR" \
-    "$HERMES_REAL_BIN" update --yes --no-gateway-restart </dev/null 2>&1 | log_stream
-  rc=${PIPESTATUS[0]}
-
-  resume_all
-  if [ "${IS_DAEMON:-0}" = 1 ]; then
-    trap 'persist_vol_mounted && /opt/hermes-signal/bin/hermes-signal save --quiet 2>/dev/null || true; rm -f "$HS_AUTOUPDATE_PID"; exit 0' INT TERM EXIT
+  local rc=0
+  if [ "${#changed[@]}" -eq 0 ]; then
+    log "all container images are up to date (${roles[*]})"
   else
-    trap - INT TERM
+    log "newer container images available (${changed[*]}); saving state and upgrading"
+    persist_vol_mounted && /opt/hermes-signal/bin/hermes-signal save --quiet 2>/dev/null || true
+    /opt/hermes-signal/bin/hermes-containers upgrade 2>&1 | log_stream
+    rc=${PIPESTATUS[0]}
+    if [ "$rc" -eq 0 ]; then
+      local ver
+      ver="$(docker exec "$HS_HERMES_CTR" "$HERMES_REAL_BIN" --version 2>/dev/null | head -n1 || true)"
+      log "container upgrade finished (${ver:-ok})"
+    else
+      log "container upgrade failed (exit $rc)"
+    fi
   fi
 
-  if [ "$rc" -eq 0 ]; then
-    local ver
-    ver="$(docker exec "$HS_HERMES_CTR" "$HERMES_REAL_BIN" --version 2>/dev/null | head -n1)"
-    log "finished ($ver)"
-  else
-    log "failed (exit $rc); full Hermes log: $HERMES_HOME/logs/update.log"
-  fi
+  check_root_workload_update
   return "$rc"
 }
 
@@ -219,7 +263,6 @@ exec 7>"$HS_AUTOUPDATE_LOCK"
 if ! flock -n 7; then
   exit 0
 fi
-IS_DAEMON=1
 echo "$$" > "$HS_AUTOUPDATE_PID"
 trap 'persist_vol_mounted && /opt/hermes-signal/bin/hermes-signal save --quiet 2>/dev/null || true; rm -f "$HS_AUTOUPDATE_PID"; exit 0' INT TERM EXIT
 
@@ -238,9 +281,9 @@ while :; do
   next="$(cat "$STATE_FILE" 2>/dev/null || echo 0)"
   [[ "$next" =~ ^[0-9]+$ ]] || next="$(next_window)"
   now="$(date +%s)"
-  # Periodically sync compact Hermes state (~3.5 MB) to the cloud volume so
-  # skills, cron, memories, scripts, and config survive recreates.
-  if persist_vol_mounted && [ $(( now - last_save )) -ge 1800 ] && [ -x "$HERMES_REAL_BIN" ]; then
+  # Periodically sync compact Hermes state to the cloud volume so skills,
+  # cron, memories, scripts, and config survive recreates.
+  if persist_vol_mounted && [ $(( now - last_save )) -ge 1800 ] && [ -d "$HERMES_HOME" ]; then
     /opt/hermes-signal/bin/hermes-signal save --quiet 2>/dev/null && last_save="$now" || true
   fi
   if [ "$next" -gt "$now" ]; then

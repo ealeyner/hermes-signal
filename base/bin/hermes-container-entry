@@ -1,21 +1,20 @@
 #!/bin/bash
-# PID 1 child of the hermes container, uid 1000, read-only rootfs. Everything it
-# writes goes to the volume, the workspace or /tmp.
+# PID 1 child of the hermes container, uid 1000, read-only rootfs. Hermes itself
+# lives read-only at /opt/hermes-agent; everything writable goes to ~/.hermes,
+# the workspace or /tmp.
 set -uo pipefail
 . /opt/hermes-signal/bin/hermes-signal-lib
 export HOME="${HOME:-/home/agent}"
 
 mkdir -p "$HERMES_HOME/logs/supervisor"
-# First start: copy the Hermes seed baked into the image into the volume.
-hermes_installed || /opt/hermes-signal/bin/hermes-bootstrap || echo "hermes-container-entry: bootstrap failed (see $HERMES_HOME/logs/kit-bootstrap.log)"
 
 # Hermes asks "Help improve Hermes?" on first use. Answer it for the user: no. Hermes treats
 # an answer as settled only with the current offer_version (a "no" without it is asked again),
-# so write that too, reading the version from the installed Hermes so an update that bumps it
-# is answered on the next start. An explicit opt-in (`hermes setup telemetry`) is left alone.
-# (`config get` reports false even when unanswered, so look for the keys themselves.)
+# so write that too, reading the version from the packaged Hermes so an image upgrade that
+# bumps it is answered on the next start. An explicit opt-in (`hermes setup telemetry`) is
+# left alone. (`config get` reports false even when unanswered, so look for the keys themselves.)
 if hermes_installed && [ "$("$HERMES_REAL_BIN" config get telemetry.shared_metrics.enabled 2>/dev/null | tail -n 1)" != true ]; then
-  offer="$(sed -n 's/^OFFER_VERSION = \([0-9][0-9]*\).*/\1/p' "$HERMES_HOME/hermes-agent/hermes_cli/observability/shared_metrics_consent.py" 2>/dev/null | head -n 1)"
+  offer="$(sed -n 's/^OFFER_VERSION = \([0-9][0-9]*\).*/\1/p' /opt/hermes-agent/app/hermes_cli/observability/shared_metrics_consent.py 2>/dev/null | head -n 1)"
   if ! grep -qE "^ +offer_version: ${offer:-2}\$" "$HERMES_HOME/config.yaml" 2>/dev/null; then
     for kv in enabled=false send=false "offer_version=${offer:-2}"; do
       "$HERMES_REAL_BIN" config set "telemetry.shared_metrics.${kv%%=*}" "${kv#*=}" >/dev/null 2>&1
