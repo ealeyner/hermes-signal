@@ -1,0 +1,72 @@
+name: bump-deps
+
+# Daily at 04:00 UTC (before the 05:23 UTC daily publish) + manual run:
+# checks checksum-pinned binary releases (signal-cli + libsignal, lightpanda,
+# gogcli) and the docker/inference mixin tag. Validates with scripts/test-unit.sh
+# before opening and squash-merging a PR so the 05:23 UTC publish.yml builds,
+# smoke-tests on amd64 + arm64, validates with kit-tck, and publishes.
+
+on:
+  schedule:
+    - cron: "0 4 * * *"
+  workflow_dispatch:
+
+concurrency:
+  group: bump-deps
+  cancel-in-progress: true
+
+permissions:
+  contents: write
+  pull-requests: write
+
+jobs:
+  bump:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Check and bump pinned dependencies
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 -I scripts/bump-deps.py --summary /tmp/bump-summary.md
+
+      - name: Run unit & contract tests on bumped tree
+        run: scripts/test-unit.sh
+
+      - name: Open and merge pull request
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          if git diff --quiet; then
+            echo "No pinned dependency updates."
+            exit 0
+          fi
+
+          branch="chore/bump-pinned-deps"
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git checkout -B "$branch"
+          git add base/Dockerfile.signal base/Dockerfile.lightpanda examples/sidecars/gog/Dockerfile kit-set/hermes-signal-with-inference.yaml
+          git commit -m "chore(deps): bump pinned upstream versions"
+          head_sha="$(git rev-parse HEAD)"
+          git push --force origin "$branch"
+
+          body="$(cat <<EOF
+          Automated daily bump of checksum-pinned upstream versions:
+
+          $(cat /tmp/bump-summary.md)
+
+          \`scripts/test-unit.sh\` passed on \`${head_sha}\`. The daily \`publish.yml\` run (05:23 UTC) builds, runs \`scripts/smoke.sh\` on \`amd64\` + \`arm64\`, validates with \`kit-tck\`, and publishes to Docker Hub.
+          EOF
+          )"
+
+          pr="$(gh pr list --head "$branch" --state open --json number --jq '.[0].number // empty')"
+          if [ -n "$pr" ]; then
+            gh pr edit "$pr" --body "$body"
+          else
+            url="$(gh pr create --base main --head "$branch" \
+              --title "chore(deps): bump pinned upstream versions" \
+              --body "$body")"
+            pr="${url##*/}"
+          fi
+          gh pr merge "$pr" --squash --delete-branch --match-head-commit "$head_sha"

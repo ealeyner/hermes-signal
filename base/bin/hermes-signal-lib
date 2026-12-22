@@ -15,12 +15,14 @@ SUPERVISOR_CONF=/etc/hermes-signal/supervisord-hermes.conf
 #                     execute anything the agent can write (~/.hermes, the workspace).
 #   hermes-container  the agent's container
 #   signal-container  the signal-cli container
-#   browser-container Chromium
+#   browser-container Chromium or Lightpanda
 HS_ROLE="${HERMES_SIGNAL_ROLE:-sandbox}"
 
 HS_SIGNAL_CTR=hs-signal
 HS_HERMES_CTR=hs-hermes
 HS_BROWSER_CTR=hs-browser
+HS_HERMES_IP=172.30.0.10
+HS_SIGNAL_IP=172.30.0.11
 HS_BROWSER_IP=172.30.0.12
 
 # Local sandbox-only state (always on the sandbox's own disk, never on the
@@ -29,15 +31,26 @@ HS_LOCAL_STATE_DIR=/var/lib/hermes-signal-state
 HS_AUTOUPDATE_DIR=/var/lib/hermes-signal-state/autoupdate
 HS_AUTOUPDATE_PID=/tmp/hermes-autoupdate.pid
 HS_AUTOUPDATE_LOCK=/tmp/hermes-autoupdate.lock
+HS_SAVE_LOCK=/tmp/hermes-state-save.lock
 HS_ROOT_UPDATE_FILE=/var/lib/hermes-signal-state/root-update-available
 HS_ROOT_NOTIFIED_FILE=/var/lib/hermes-signal-state/root-update-notified
 HS_BROWSER_STATE_FILE=/var/lib/hermes-signal-state/browser-enabled
+HS_SIGNAL_MODE_FILE=/var/lib/hermes-signal-state/signal-mode
+HS_SIDECAR_TOKEN_DIR=/var/lib/hermes-signal-state/sidecar-tokens
 
 # Compact Hermes user-state and workspace archives stored on the 89 MB cloud
 # volume when mounted at /var/lib/hermes-signal.
 HS_PERSIST_DIR=/var/lib/hermes-signal
 HS_PERSIST_STATE=/var/lib/hermes-signal/hermes-state.tar.gz
 HS_PERSIST_WORKSPACE=/var/lib/hermes-signal/hermes-workspace.tar.gz
+HS_PERSIST_META=/var/lib/hermes-signal/last-save.json
+
+# Pluggable sidecar drop-ins (root-owned, never inside ~/.hermes):
+#   /etc/hermes-signal/sidecars.d/*.conf      shipped by sbx mixin kits
+#   /var/lib/hermes-signal/sidecars.d/*.conf  added via `hermes-signal sidecar add` (persisted on cloud volume)
+HS_SIDECARS_DIR=/etc/hermes-signal/sidecars.d
+HS_PERSIST_SIDECARS_DIR=/var/lib/hermes-signal/sidecars.d
+HS_PERSIST_SIDECAR_DATA=/var/lib/hermes-signal/sidecars
 
 # Immutable Hermes CLI inside hs-hermes (built on DHI Python 3.14).
 HERMES_REAL_BIN=/opt/hermes-agent/.venv/bin/hermes
@@ -45,44 +58,397 @@ HERMES_REAL_BIN=/opt/hermes-agent/.venv/bin/hermes
 host_mem_mb() { awk '/^MemTotal:/ { printf "%d\n", $2 / 1024; exit }' /proc/meminfo 2>/dev/null || echo 4096; }
 persist_vol_mounted() { awk -v p="$HS_PERSIST_DIR" '$5 == p {f=1} END {exit !f}' /proc/self/mountinfo 2>/dev/null; }
 
-# Whether the optional Chromium browser container is enabled (default: true).
+# Which browser engine is selected: "chromium" (default), "lightpanda", or "false".
 # Reads HERMES_KIT_BROWSER from the env first, falling back to the persisted
-# setting recorded at sandbox startup (so interactive admin commands like
-# `hermes-signal upgrade` and `hermes-autoupdate` match the kit arg).
-browser_enabled() {
+# setting recorded at sandbox startup (so interactive admin commands match).
+browser_mode() {
   local val="${HERMES_KIT_BROWSER:-}"
   if [ -z "$val" ] && [ -r "$HS_BROWSER_STATE_FILE" ]; then
     val="$(cat "$HS_BROWSER_STATE_FILE" 2>/dev/null || true)"
   fi
-  case "${val:-true}" in
-    false|0|no|off) return 1 ;;
-    *) return 0 ;;
+  case "${val:-chromium}" in
+    false|0|no|off)              echo "false" ;;
+    lightpanda|lp)               echo "lightpanda" ;;
+    true|1|yes|on|chromium)      echo "chromium" ;;
+    *)
+      echo "hermes-signal: warning: unknown browser mode '$val' (expected chromium|lightpanda|false); defaulting to chromium" >&2
+      echo "chromium" ;;
   esac
+}
+
+browser_enabled() { [ "$(browser_mode)" != "false" ]; }
+
+# Effective Signal filtering mode: "note-to-self" (default) or "all".
+signal_mode() {
+  local val="${HERMES_KIT_SIGNAL_MODE:-}"
+  if [ -z "$val" ] && [ -r "$HS_SIGNAL_MODE_FILE" ]; then
+    val="$(cat "$HS_SIGNAL_MODE_FILE" 2>/dev/null || true)"
+  fi
+  case "${val:-note-to-self}" in
+    all) echo "all" ;;
+    *)   echo "note-to-self" ;;
+  esac
+}
+
+# Validate a gzip tar archive safely before extraction (isolated Python):
+# rejects symlinks, hardlinks, devices/FIFOs, absolute paths, '..' segments,
+# and archives exceeding max uncompressed bytes (default 256 MiB).
+check_tar_safe() {
+  local archive="$1" max_bytes="${2:-268435456}" max_members="${3:-10000}"
+  python3 -I - "$archive" "$max_bytes" "$max_members" <<'PY'
+import posixpath, sys, tarfile
+
+archive = sys.argv[1]
+max_bytes = int(sys.argv[2])
+max_members = int(sys.argv[3])
+total = 0
+count = 0
+
+try:
+    with tarfile.open(archive, "r:gz") as tf:
+        for m in tf:
+            count += 1
+            if count > max_members:
+                sys.stderr.write(f"refusing archive exceeding {max_members} members\n")
+                sys.exit(1)
+            if m.issym() or m.islnk() or m.isdev() or m.isfifo():
+                sys.stderr.write(f"refusing special/link tar member: {m.name!r} (type={m.type!r})\n")
+                sys.exit(1)
+            if not (m.isfile() or m.isdir()):
+                sys.stderr.write(f"refusing unsupported tar member type: {m.name!r}\n")
+                sys.exit(1)
+            raw = m.name
+            if raw.startswith("/") or raw.startswith("\\"):
+                sys.stderr.write(f"refusing absolute path in archive: {raw!r}\n")
+                sys.exit(1)
+            parts = raw.replace("\\", "/").split("/")
+            if ".." in parts:
+                sys.stderr.write(f"refusing traversal path in archive: {raw!r}\n")
+                sys.exit(1)
+            norm = posixpath.normpath(raw)
+            if norm.startswith("/") or norm == ".." or norm.startswith("../"):
+                sys.stderr.write(f"refusing unsafe normalized path in archive: {raw!r}\n")
+                sys.exit(1)
+            if m.size < 0:
+                sys.stderr.write(f"refusing negative size in archive: {raw!r}\n")
+                sys.exit(1)
+            total += m.size
+            if total > max_bytes:
+                sys.stderr.write(f"refusing archive exceeding {max_bytes} uncompressed bytes\n")
+                sys.exit(1)
+except tarfile.TarError as exc:
+    sys.stderr.write(f"invalid gzip tar archive {archive!r}: {exc}\n")
+    sys.exit(1)
+PY
+}
+
+# Sidecar discovery and strict KEY=VALUE parser (never `source`s .conf files).
+sidecar_valid_name() {
+  local n="${1:-}"
+  [[ "$n" =~ ^[a-z][a-z0-9-]{0,31}$ ]] || return 1
+  case "$n" in
+    hermes|signal|browser|lightpanda|all) return 1 ;;
+  esac
+  return 0
+}
+
+sidecar_conf_path() {
+  local name="$1"
+  sidecar_valid_name "$name" || return 1
+  if [ -r "$HS_PERSIST_SIDECARS_DIR/${name}.conf" ]; then
+    printf '%s' "$HS_PERSIST_SIDECARS_DIR/${name}.conf"
+  elif [ -r "$HS_SIDECARS_DIR/${name}.conf" ]; then
+    printf '%s' "$HS_SIDECARS_DIR/${name}.conf"
+  else
+    return 1
+  fi
+}
+
+sidecar_names() {
+  local d f base
+  {
+    for d in "$HS_SIDECARS_DIR" "$HS_PERSIST_SIDECARS_DIR"; do
+      [ -d "$d" ] || continue
+      for f in "$d"/*.conf; do
+        [ -r "$f" ] || continue
+        base="$(basename "$f" .conf)"
+        sidecar_valid_name "$base" && printf '%s\n' "$base"
+      done
+    done
+  } | LC_ALL=C sort -u
+}
+
+sidecar_shim_env_key() {
+  printf 'HS_CLI_SHIM_%s' "$(printf '%s' "$1" | tr '[:lower:]' '[:upper:]' | sed 's/[^A-Z0-9]/_/g')"
+}
+
+sidecar_shim_token_key() {
+  printf 'HS_CLI_TOKEN_%s' "$(printf '%s' "$1" | tr '[:lower:]' '[:upper:]' | sed 's/[^A-Z0-9]/_/g')"
+}
+
+# Load and strictly validate a sidecar config. Optional $2 overrides the .conf
+# path so callers can validate a staged file before installing it.
+sidecar_load() {
+  local name="$1" conf="${2:-}" line key val uid seen_keys=" " seen_singletons=" " skey env_k
+  sidecar_valid_name "$name" || { echo "sidecar: invalid name '$name'" >&2; return 1; }
+  if [ -z "$conf" ]; then
+    conf="$(sidecar_conf_path "$name")" || return 1
+  fi
+  [ -r "$conf" ] || { echo "sidecar '$name': unreadable config $conf" >&2; return 1; }
+  SC_NAME="$name"
+  SC_CONF="$conf"
+  SC_IMAGE=""
+  SC_USER="1002:1002"
+  SC_MEMORY="256m"
+  SC_MEMORY_LOW="128m"
+  SC_PIDS_LIMIT="256"
+  SC_TMPFS_SIZE="64m"
+  SC_DATA_MOUNT=""
+  SC_PORT=""
+  SC_HEALTH_PATH=""
+  SC_AUTO_UPDATE="true"
+  SC_ENVS=()
+  SC_PASS_ENVS=()
+  SC_HERMES_ENVS=()
+  SC_CLI_SHIMS=()
+
+  while IFS= read -r line || [ -n "$line" ]; do
+    line="${line%$'\r'}"
+    [[ "$line" =~ ^[[:space:]]*($|#) ]] && continue
+    [[ "$line" == *=* ]] || { echo "sidecar '$name': malformed line in $conf: $line" >&2; return 1; }
+    key="${line%%=*}"
+    val="${line#*=}"
+    key="${key#"${key%%[![:space:]]*}"}"; key="${key%"${key##*[![:space:]]}"}"
+    val="${val#"${val%%[![:space:]]*}"}"; val="${val%"${val##*[![:space:]]}"}"
+    if [[ "$val" =~ ^\".*\"$ ]] || [[ "$val" =~ ^\'.*\'$ ]]; then
+      val="${val:1:${#val}-2}"
+    else
+      val="${val%%[[:space:]]#*}"
+      val="${val%"${val##*[![:space:]]}"}"
+    fi
+    case "$key" in
+      IMAGE|USER|MEMORY|MEMORY_LOW|PIDS_LIMIT|TMPFS_SIZE|DATA_MOUNT|PORT|HEALTH_PATH|AUTO_UPDATE)
+        case "$seen_singletons" in
+          *" $key "*) echo "sidecar '$name': duplicate key '$key' in $conf" >&2; return 1 ;;
+        esac
+        seen_singletons="${seen_singletons}${key} " ;;
+    esac
+    case "$key" in
+      IMAGE)       SC_IMAGE="$val" ;;
+      USER)        SC_USER="$val" ;;
+      MEMORY)      SC_MEMORY="$val" ;;
+      MEMORY_LOW)  SC_MEMORY_LOW="$val" ;;
+      PIDS_LIMIT)  SC_PIDS_LIMIT="$val" ;;
+      TMPFS_SIZE)  SC_TMPFS_SIZE="$val" ;;
+      DATA_MOUNT)  SC_DATA_MOUNT="$val" ;;
+      PORT)        SC_PORT="$val" ;;
+      HEALTH_PATH) SC_HEALTH_PATH="$val" ;;
+      AUTO_UPDATE) SC_AUTO_UPDATE="$val" ;;
+      ENV)
+        [[ "$val" =~ ^([A-Za-z_][A-Za-z0-9_]*)= ]] || { echo "sidecar '$name': invalid ENV '$val'" >&2; return 1; }
+        env_k="${BASH_REMATCH[1]}"
+        case "$env_k" in
+          PATH|LD_PRELOAD|LD_LIBRARY_PATH|HS_ALLOWED_CLIENT_IP|HS_BRIDGE_TOKEN|HERMES_SIGNAL_ROLE)
+            echo "sidecar '$name': reserved ENV key '$env_k'" >&2; return 1 ;;
+        esac
+        SC_ENVS+=("$val") ;;
+      PASS_ENV)
+        [[ "$val" =~ ^[A-Za-z_][A-Za-z0-9_]*$ ]] || { echo "sidecar '$name': invalid PASS_ENV '$val'" >&2; return 1; }
+        SC_PASS_ENVS+=("$val") ;;
+      HERMES_ENV)
+        [[ "$val" =~ ^([A-Za-z_][A-Za-z0-9_]*)= ]] || { echo "sidecar '$name': invalid HERMES_ENV '$val'" >&2; return 1; }
+        env_k="${BASH_REMATCH[1]}"
+        case "$env_k" in
+          PATH|LD_PRELOAD|LD_LIBRARY_PATH|HERMES_HOME|HOME|SIGNAL_HTTP_URL|BROWSER_CDP_URL|HERMES_SIGNAL_ROLE)
+            echo "sidecar '$name': reserved HERMES_ENV key '$env_k'" >&2; return 1 ;;
+        esac
+        SC_HERMES_ENVS+=("$val") ;;
+      CLI_SHIM)
+        [[ "$val" =~ ^[A-Za-z0-9][A-Za-z0-9._-]*$ ]] && [ "$val" != "." ] && [ "$val" != ".." ] \
+          || { echo "sidecar '$name': invalid CLI_SHIM '$val'" >&2; return 1; }
+        skey="$(sidecar_shim_env_key "$val")"
+        case "$seen_keys" in
+          *" $skey "*) echo "sidecar '$name': CLI_SHIM '$val' collides on env key $skey" >&2; return 1 ;;
+        esac
+        seen_keys="${seen_keys}${skey} "
+        SC_CLI_SHIMS+=("$val") ;;
+      *)
+        echo "sidecar '$name': unknown key '$key' in $conf" >&2
+        return 1 ;;
+    esac
+  done < "$conf"
+
+  [ -n "$SC_IMAGE" ] || { echo "sidecar '$name': missing IMAGE in $conf" >&2; return 1; }
+  [[ "$SC_USER" =~ ^([0-9]+):([0-9]+)$ ]] || { echo "sidecar '$name': USER must be numeric uid:gid (got '$SC_USER')" >&2; return 1; }
+  uid="${BASH_REMATCH[1]}"
+  [ "$uid" -ne 0 ] || { echo "sidecar '$name': refusing root USER=0:*" >&2; return 1; }
+  [[ "$SC_MEMORY" =~ ^[0-9]+[bBkKmMgG]?$ ]] || { echo "sidecar '$name': invalid MEMORY '$SC_MEMORY'" >&2; return 1; }
+  [[ "$SC_MEMORY_LOW" =~ ^[0-9]+[bBkKmMgG]?$ ]] || { echo "sidecar '$name': invalid MEMORY_LOW '$SC_MEMORY_LOW'" >&2; return 1; }
+  [[ "$SC_TMPFS_SIZE" =~ ^[0-9]+[bBkKmMgG]?$ ]] || { echo "sidecar '$name': invalid TMPFS_SIZE '$SC_TMPFS_SIZE'" >&2; return 1; }
+  [[ "$SC_PIDS_LIMIT" =~ ^[0-9]+$ ]] && [ "$SC_PIDS_LIMIT" -ge 16 ] || { echo "sidecar '$name': invalid PIDS_LIMIT '$SC_PIDS_LIMIT'" >&2; return 1; }
+  case "$SC_AUTO_UPDATE" in
+    true|false) ;;
+    *) echo "sidecar '$name': AUTO_UPDATE must be true or false (got '$SC_AUTO_UPDATE')" >&2; return 1 ;;
+  esac
+  if [ -n "$SC_DATA_MOUNT" ]; then
+    [[ "$SC_DATA_MOUNT" == /* ]] && [[ "$SC_DATA_MOUNT" != *..* ]] \
+      || { echo "sidecar '$name': unsafe DATA_MOUNT '$SC_DATA_MOUNT'" >&2; return 1; }
+  fi
+  if [ -n "$SC_PORT" ]; then
+    [[ "$SC_PORT" =~ ^[0-9]+$ ]] && [ "$SC_PORT" -ge 1 ] && [ "$SC_PORT" -le 65535 ] \
+      || { echo "sidecar '$name': invalid PORT '$SC_PORT'" >&2; return 1; }
+  fi
+  if [ -n "$SC_HEALTH_PATH" ]; then
+    [[ "$SC_HEALTH_PATH" == /* ]] || { echo "sidecar '$name': HEALTH_PATH must start with / (got '$SC_HEALTH_PATH')" >&2; return 1; }
+  fi
+  if [ "${#SC_CLI_SHIMS[@]}" -gt 0 ] && [ -z "$SC_PORT" ]; then
+    SC_PORT="8080"
+  fi
+  return 0
+}
+
+# Verify no two configured sidecars declare CLI shims that normalize to the
+# same HS_CLI_SHIM_* environment variable or binary name.
+sidecar_check_conflicts() {
+  local target_name="${1:-}" target_conf="${2:-}" sc cmd skey seen=" " names=()
+  mapfile -t names < <(sidecar_names)
+  if [ -n "$target_name" ]; then
+    local present=0
+    for sc in "${names[@]}"; do [ "$sc" = "$target_name" ] && present=1; done
+    [ "$present" = 1 ] || names+=("$target_name")
+  fi
+  for sc in "${names[@]}"; do
+    [ -n "$sc" ] || continue
+    if [ "$sc" = "$target_name" ] && [ -n "$target_conf" ]; then
+      sidecar_load "$sc" "$target_conf" || return 1
+    else
+      sidecar_load "$sc" || return 1
+    fi
+    for cmd in "${SC_CLI_SHIMS[@]}"; do
+      skey="$(sidecar_shim_env_key "$cmd")"
+      case "$seen" in
+        *" $skey "*)
+          echo "sidecar '$sc': CLI_SHIM '$cmd' ($skey) conflicts with another sidecar" >&2
+          return 1 ;;
+      esac
+      seen="${seen}${skey} "
+    done
+  done
+  return 0
 }
 
 # Value of KEY from the process env, falling back to $HERMES_HOME/.env.
 env_get() {
   local key="$1" val="${!1:-}"
-  if [ -z "$val" ] && [ -f "$HERMES_ENV_FILE" ]; then
+  if [ -z "$val" ] && [ -f "$HERMES_ENV_FILE" ] && [ ! -L "$HERMES_ENV_FILE" ]; then
     val="$(sed -n "s/^[[:space:]]*\(export[[:space:]]\+\)\?${key}=//p" "$HERMES_ENV_FILE" | tail -n1)"
     val="${val%\"}"; val="${val#\"}"; val="${val%\'}"; val="${val#\'}"
   fi
   printf '%s' "$val"
 }
 
-# Insert or replace KEY=VALUE in $HERMES_HOME/.env (mode 0600).
+# Insert or replace KEY=VALUE in $HERMES_HOME/.env (mode 0600) safely using
+# isolated Python with O_NOFOLLOW + atomic replace so symlinks planted in an
+# agent-writable directory are never followed.
 env_set() {
-  local key="$1" value="$2" tmp
+  local key="$1" value="$2"
   mkdir -p "$HERMES_HOME"
-  # The agent can write this directory: never follow a link it planted.
-  [ -L "$HERMES_ENV_FILE" ] && rm -f "$HERMES_ENV_FILE"
-  touch "$HERMES_ENV_FILE"
-  chmod 600 "$HERMES_ENV_FILE"
-  tmp="$(mktemp "$HERMES_ENV_FILE.XXXX")"
-  grep -vE "^[[:space:]]*(export[[:space:]]+)?${key}=" "$HERMES_ENV_FILE" > "$tmp" || true
-  printf '%s=%s\n' "$key" "$value" >> "$tmp"
-  chmod 600 "$tmp"
-  mv "$tmp" "$HERMES_ENV_FILE"
+  python3 -I - "$HERMES_HOME" "$key" "$value" <<'PY'
+import errno, os, re, secrets, stat, sys
+
+hdir, key, value = sys.argv[1], sys.argv[2], sys.argv[3]
+if not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", key):
+    sys.stderr.write(f"env_set: invalid key {key!r}\n")
+    sys.exit(1)
+if "\n" in value or "\r" in value:
+    sys.stderr.write("env_set: value must not contain newlines\n")
+    sys.exit(1)
+
+st = os.lstat(hdir)
+if stat.S_ISLNK(st.st_mode) or not stat.S_ISDIR(st.st_mode):
+    sys.stderr.write(f"env_set: refusing non-directory or symlink {hdir!r}\n")
+    sys.exit(1)
+
+dir_fd = os.open(hdir, os.O_RDONLY | os.O_DIRECTORY | getattr(os, "O_NOFOLLOW", 0))
+try:
+    lines = []
+    open_flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+    try:
+        fd = os.open(".env", open_flags, dir_fd=dir_fd)
+        try:
+            fst = os.fstat(fd)
+            if not stat.S_ISREG(fst.st_mode):
+                os.close(fd)
+                os.unlink(".env", dir_fd=dir_fd)
+            else:
+                with os.fdopen(fd, "r", encoding="utf-8", errors="replace") as f:
+                    lines = f.read().splitlines()
+        except Exception:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+            raise
+    except FileNotFoundError:
+        pass
+    except OSError as exc:
+        if exc.errno == errno.ELOOP:
+            os.unlink(".env", dir_fd=dir_fd)
+        else:
+            raise
+
+    pat = re.compile(rf"^\s*(?:export\s+)?{re.escape(key)}=")
+    kept = [ln for ln in lines if not pat.match(ln)]
+    kept.append(f"{key}={value}")
+
+    tmp_name = f".env.tmp.{os.getpid()}.{secrets.token_hex(6)}"
+    tfd = os.open(tmp_name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0), 0o600, dir_fd=dir_fd)
+    try:
+        os.fchmod(tfd, 0o600)
+        with os.fdopen(tfd, "w", encoding="utf-8") as f:
+            f.write("\n".join(kept) + "\n")
+        os.replace(tmp_name, ".env", src_dir_fd=dir_fd, dst_dir_fd=dir_fd)
+    except Exception:
+        try:
+            os.unlink(tmp_name, dir_fd=dir_fd)
+        except OSError:
+            pass
+        raise
+finally:
+    os.close(dir_fd)
+PY
+}
+
+# Safely write a small file inside an agent-writable directory using O_NOFOLLOW + atomic replace.
+safe_write_agent_file() {
+  local dir="$1" fname="$2" content="$3" mode="${4:-0644}"
+  python3 -I - "$dir" "$fname" "$content" "$mode" <<'PY'
+import os, secrets, stat, sys
+
+d, fname, content, mode = sys.argv[1], sys.argv[2], sys.argv[3], int(sys.argv[4], 8)
+if "/" in fname or fname in ("", ".", ".."):
+    sys.exit(1)
+st = os.lstat(d)
+if stat.S_ISLNK(st.st_mode) or not stat.S_ISDIR(st.st_mode):
+    sys.exit(1)
+dfd = os.open(d, os.O_RDONLY | os.O_DIRECTORY | getattr(os, "O_NOFOLLOW", 0))
+try:
+    tmp = f".{fname}.tmp.{os.getpid()}.{secrets.token_hex(4)}"
+    tfd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0), mode, dir_fd=dfd)
+    try:
+        os.fchmod(tfd, mode)
+        with os.fdopen(tfd, "w", encoding="utf-8") as f:
+            f.write(content)
+        os.replace(tmp, fname, src_dir_fd=dfd, dst_dir_fd=dfd)
+    except Exception:
+        try:
+            os.unlink(tmp, dir_fd=dfd)
+        except OSError:
+            pass
+        raise
+finally:
+    os.close(dfd)
+PY
 }
 
 hermes_installed() { [ -x "$HERMES_REAL_BIN" ]; }

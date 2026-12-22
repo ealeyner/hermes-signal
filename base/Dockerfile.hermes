@@ -27,12 +27,15 @@ ARG HERMES_RELEASE=v1.0.8
 ARG HERMES_COMMIT=
 RUN set -eux; \
     mkdir -p /opt/hermes-agent/app; \
-    if [ -n "${HERMES_RELEASE}" ]; then \
+    if [ -n "${HERMES_COMMIT}" ]; then \
+      commit="${HERMES_COMMIT}"; \
+      url="https://github.com/NousResearch/hermes-agent/archive/${commit}.tar.gz"; \
+    elif [ -n "${HERMES_RELEASE}" ]; then \
       url="https://github.com/NousResearch/hermes-agent/archive/refs/tags/${HERMES_RELEASE}.tar.gz"; \
-      commit="${HERMES_COMMIT:-$(git ls-remote --tags https://github.com/NousResearch/hermes-agent.git "refs/tags/${HERMES_RELEASE}^{}" "refs/tags/${HERMES_RELEASE}" | awk 'NR==1{c=$1} /\^\{\}$/{c=$1} END{print c}')}"; \
+      commit="$(git ls-remote --tags https://github.com/NousResearch/hermes-agent.git "refs/tags/${HERMES_RELEASE}^{}" "refs/tags/${HERMES_RELEASE}" | awk 'NR==1{c=$1} /\^\{\}$/{c=$1} END{print c}')"; \
     else \
       url="https://github.com/NousResearch/hermes-agent/archive/refs/heads/main.tar.gz"; \
-      commit="${HERMES_COMMIT:-$(git ls-remote https://github.com/NousResearch/hermes-agent.git refs/heads/main | awk '{print $1}')}"; \
+      commit="$(git ls-remote https://github.com/NousResearch/hermes-agent.git refs/heads/main | awk '{print $1}')"; \
     fi; \
     curl -fsSL --retry 3 "$url" | tar -xz -C /opt/hermes-agent/app --strip-components=1; \
     python3.14 -m venv /opt/hermes-agent/.venv; \

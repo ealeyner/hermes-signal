@@ -49,8 +49,9 @@ Container images (`hs-hermes`, `hs-signal`, `hs-browser`) already auto-upgrade i
 curl -fsSL https://raw.githubusercontent.com/mcavage/hermes-signal/main/scripts/setup-rotator.sh | bash
 ```
 
-- Test the schedule immediately: `sbx --cloud schedule run rotate-hermes-signal`
-- Check run history: `sbx --cloud schedule runs rotate-hermes-signal`
+- Find the schedule ID: `sbx --cloud schedule ls`
+- Test the schedule immediately: `sbx --cloud schedule run <schedule-id>`
+- Check run history: `sbx --cloud schedule runs <schedule-id>`
 
 ## 3. Link Signal & Verify Health
 

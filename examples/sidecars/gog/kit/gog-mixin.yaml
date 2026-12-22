@@ -1,0 +1,56 @@
+# syntax=docker/sandbox-kit:3
+#
+# Example sbx mixin kit that adds an isolated Google Workspace (`gog`) sidecar
+# to any hermes-signal sandbox:
+#   - Opens only the Google Workspace API hosts in the sandbox network policy
+#   - Installs /etc/hermes-signal/sidecars.d/gog.conf (root-owned, unreachable by Hermes)
+#   - Tells Hermes that `gog` is available as a normal CLI command
+#
+# Compose it in a kit-set alongside mcavage/hermes-signal-workload and
+# docker/inference, or build & push it as your own mixin kit.
+schemaVersion: "3"
+kind: mixin
+displayName: Google Workspace (gog) sidecar for Hermes
+description: >-
+  Runs openclaw/gogcli in an isolated sidecar container (hs-gog) so Google
+  Workspace OAuth tokens stay out of hs-hermes while Hermes uses `gog` as a
+  normal CLI command.
+version: "1.0.0"
+licenses: [MIT]
+
+integrates: [hermes-signal]
+
+args:
+  gogImage:
+    default: docker.io/REPLACE_ME/hermes-sidecar-gog:latest
+    description: Multi-arch image built from examples/sidecars/gog/Dockerfile
+    buildArg: GOG_IMAGE
+
+capabilities:
+  - type: com.docker.sandbox/network-policy@1
+    config:
+      install:
+        allow: []
+      runtime:
+        allow:
+          - "*.googleapis.com:443"
+          - oauth2.googleapis.com:443
+          - accounts.google.com:443
+
+  - type: com.docker.sandbox/agent-context@1
+    optional: true
+    config: &ctx
+      filename: AGENTS.md
+      directory: /home/agent
+      content: |
+        ## Google Workspace (`gog` sidecar)
+
+        - The `gog` CLI is available on `PATH` (backed by an isolated sidecar
+          container `hs-gog`). Use it normally for Gmail, Calendar, Drive, and
+          Docs (for example `gog gmail search "is:unread" --json`).
+        - Google OAuth tokens live inside `hs-gog` and are unreachable from
+          here; `gog auth ...` is disabled over the bridge and managed by the
+          human from the sandbox admin shell.
+  - type: com.docker.sandbox/agent-context@2
+    optional: true
+    config: *ctx

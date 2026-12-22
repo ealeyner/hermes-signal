@@ -9,13 +9,17 @@
 # Used by CI (.github/workflows/publish.yml); also runs locally on a built set.
 set -euo pipefail
 
-workload="${1:?usage: smoke.sh <workload> <hermes> <signal> <browser> [expected-hermes-release]}"
-hermes="${2:?}"; signal="${3:?}"; browser="${4:?}"; expect="${5:-}"
+workload="${1:?usage: smoke.sh <workload> <hermes> <signal> <browser> [expected-hermes-release] [lightpanda]}"
+hermes="${2:?}"; signal="${3:?}"; browser="${4:?}"; expect="${5:-}"; lightpanda="${6:-}"
 here="$(cd "$(dirname "$0")" && pwd)"
 tmp="$(mktemp -d)"
+SMOKE_ID="$$"
+SMOKE_CTR="smoke-hermes-${SMOKE_ID}"
+SMOKE_VOLS=("hs-smoke-cache-${SMOKE_ID}" "hs-smoke-local-${SMOKE_ID}" "hs-smoke-config-${SMOKE_ID}")
 # Files the containers created are owned by uid 1000, not the CI user: remove them as root in a container.
 cleanup() {
-  docker rm -f smoke-hermes >/dev/null 2>&1 || true
+  docker rm -f "$SMOKE_CTR" >/dev/null 2>&1 || true
+  docker volume rm -f "${SMOKE_VOLS[@]}" >/dev/null 2>&1 || true
   docker run --rm -u root -v "$tmp:/t" --entrypoint sh "$workload" -c 'rm -rf /t/home' >/dev/null 2>&1 || true
   rm -rf "$tmp" 2>/dev/null || true
 }
@@ -34,7 +38,20 @@ out="$(docker run --rm "${RO[@]}" --tmpfs /data/signal-cli:rw,uid=1001,gid=1001,
 need "signal entrypoint parks until an account is linked" grep -q 'no account linked yet' <<<"$out"
 out="$(docker run --rm "${RO[@]}" --tmpfs /data/signal-cli:rw,uid=1001,gid=1001,mode=0700 --entrypoint bash "$signal" -c 'mkdir -p /data/signal-cli/data; echo "{\"accounts\":[{\"path\":\"x\",\"number\":\"+15551234567\"}]}" > /data/signal-cli/data/accounts.json; signal-container-account')"
 need "signal account lookup parses accounts.json" test "$out" = "+15551234567"
-need "signal-proxy is valid Python" docker run --rm --entrypoint python3 "$signal" -c "import ast; ast.parse(open('/opt/hermes-signal/bin/signal-proxy').read())"
+need "signal-proxy enforces note-to-self and blocks local-file attachments" docker run --rm --entrypoint python3 "$signal" -I -c '
+import importlib.machinery, importlib.util
+loader = importlib.machinery.SourceFileLoader("sp", "/opt/hermes-signal/bin/signal-proxy")
+spec = importlib.util.spec_from_loader("sp", loader)
+sp = importlib.util.module_from_spec(spec); loader.exec_module(sp)
+req, _, _ = sp.build_safe_rpc({"jsonrpc":"2.0","id":1,"method":"send","params":{"recipient":["+15551234567"],"message":"hi"}}, "+15551234567", "uuid-1", "note-to-self")
+assert req and req["params"] == {"account":"+15551234567","recipient":["+15551234567"],"message":"hi"}, req
+bad1, _, _ = sp.build_safe_rpc({"jsonrpc":"2.0","id":2,"method":"send","params":{"recipient":["+15551234567"],"attachments":["/data/signal-cli/data/accounts.json"]}}, "+15551234567", "uuid-1", "note-to-self")
+assert bad1 is None
+bad2, _, _ = sp.build_safe_rpc({"jsonrpc":"2.0","id":3,"method":"send","params":{"recipient":["+15559999999"],"message":"leak"}}, "+15551234567", "uuid-1", "note-to-self")
+assert bad2 is None
+bad3, _, _ = sp.build_safe_rpc({"jsonrpc":"2.0","id":4,"method":"send","params":{"username":"alice.01","message":"leak"}}, "+15551234567", "uuid-1", "note-to-self")
+assert bad3 is None
+'
 
 echo "== workload image: thin admin plane (no 3 GB seed)"
 out="$(docker run --rm --entrypoint bash "$workload" -c '
@@ -45,32 +62,32 @@ out="$(docker run --rm --entrypoint bash "$workload" -c '
 need "bootstrap prepared ~/.hermes cleanly" grep -q '^Hermes state directory ready:' <<<"$out"
 need "hermes-python provides YAML for docker/inference" grep -q '^yaml ok$' <<<"$out"
 need "no 3 GB seed left in workload image" docker run --rm --entrypoint bash "$workload" -c 'test ! -e /opt/hermes-seed'
-need "admin scripts are present and valid" docker run --rm --entrypoint bash "$workload" -c 'for f in hermes-containers hermes-services hermes-signal hermes-autoupdate hermes-bootstrap; do bash -n /opt/hermes-signal/bin/$f; done'
+need "admin scripts are present and valid" docker run --rm --entrypoint bash "$workload" -c 'for f in hermes-containers hermes-services hermes-signal hermes-autoupdate hermes-bootstrap; do bash -n /opt/hermes-signal/bin/$f; done && python3 -c "import ast; ast.parse(open(\"/opt/hermes-signal/bin/hs-cli-shim\").read())"'
 need "autoupdate computes next 00:30 PT window" docker run --rm --entrypoint bash "$workload" -c 'out="$(/opt/hermes-signal/bin/hermes-autoupdate --next)"; echo "$out"; grep -Eq "^[0-9]+ [0-9]{4}-[0-9]{2}-[0-9]{2} 00:30:00 P[SD]T$" <<<"$out"'
 
 echo "== hermes container: DHI Python 3.14 + immutable Hermes"
 mkdir -p "$tmp/home"
 docker run --rm -u root -v "$tmp/home:/home/agent/.hermes" --entrypoint sh "$workload" -c 'chown 1000:1000 /home/agent/.hermes && chmod 0700 /home/agent/.hermes'
-docker run -d --name smoke-hermes "${RO[@]}" -v "$tmp/home:/home/agent/.hermes" \
-  -v hs-smoke-cache:/home/agent/.cache -v hs-smoke-local:/home/agent/.local -v hs-smoke-config:/home/agent/.config \
+docker run -d --name "$SMOKE_CTR" "${RO[@]}" -v "$tmp/home:/home/agent/.hermes" \
+  -v "${SMOKE_VOLS[0]}:/home/agent/.cache" -v "${SMOKE_VOLS[1]}:/home/agent/.local" -v "${SMOKE_VOLS[2]}:/home/agent/.config" \
   -e HERMES_KIT_AUTOUPDATE=true "$hermes" >/dev/null
 status=""
 for _ in $(seq 1 30); do
-  status="$(docker exec smoke-hermes supervisorctl -c /etc/hermes-signal/supervisord-hermes.conf status 2>/dev/null || true)"
-  grep -Eq '^hermes-gateway +(RUNNING|STARTING|EXITED|BACKOFF)' <<<"$status" && break; sleep 2
+  status="$(docker exec "$SMOKE_CTR" supervisorctl -c /etc/hermes-signal/supervisord-hermes.conf status 2>/dev/null || true)"
+  grep -Eq '^hermes-gateway +(RUNNING|STARTING|EXITED)' <<<"$status" && break; sleep 2
 done
 echo "$status"
-version="$(docker exec smoke-hermes hermes --version 2>&1 | sed -n '1p')"; echo "installed: $version"
+version="$(docker exec "$SMOKE_CTR" hermes --version 2>&1 | sed -n '1p')"; echo "installed: $version"
 if [ -n "$expect" ] && ! grep -qF "${expect#v}" <<<"$version"; then
   echo "::warning::latest release is $expect but the packaged Hermes reports: $version"
 fi
-need "hermes-gateway supervised" grep -Eq '^hermes-gateway +(RUNNING|STARTING|EXITED|BACKOFF)' <<<"$status"
-need "telemetry question answered (off)" docker exec smoke-hermes grep -q '^telemetry:' /home/agent/.hermes/config.yaml
-need "gateway run --external-supervisor exists" grep -q -- '--external-supervisor' <<<"$(docker exec smoke-hermes hermes gateway run --help 2>&1)"
-need "chat --oneshot exists" grep -q -- '--oneshot' <<<"$(docker exec smoke-hermes hermes chat --help 2>&1)"
-need "acp subcommand exists" docker exec smoke-hermes hermes acp --help >/dev/null 2>&1
-need "agent has no root, sudo or docker" bash -c "[ \"\$(docker exec smoke-hermes id -u)\" = 1000 ] && ! docker exec smoke-hermes sh -c 'command -v sudo docker' >/dev/null 2>&1"
-docker rm -f smoke-hermes >/dev/null; docker volume rm -f hs-smoke-cache hs-smoke-local hs-smoke-config >/dev/null 2>&1 || true
+need "hermes-gateway supervised (not BACKOFF/FATAL)" grep -Eq '^hermes-gateway +(RUNNING|STARTING|EXITED)' <<<"$status"
+need "telemetry question answered (off)" docker exec "$SMOKE_CTR" grep -q '^telemetry:' /home/agent/.hermes/config.yaml
+need "gateway run --external-supervisor exists" grep -q -- '--external-supervisor' <<<"$(docker exec "$SMOKE_CTR" hermes gateway run --help 2>&1)"
+need "chat --oneshot exists" grep -q -- '--oneshot' <<<"$(docker exec "$SMOKE_CTR" hermes chat --help 2>&1)"
+need "acp subcommand exists" docker exec "$SMOKE_CTR" hermes acp --help >/dev/null 2>&1
+need "agent has no root, sudo or docker" bash -c "[ \"\$(docker exec \"$SMOKE_CTR\" id -u)\" = 1000 ] && ! docker exec \"$SMOKE_CTR\" sh -c 'command -v sudo docker' >/dev/null 2>&1"
+docker rm -f "$SMOKE_CTR" >/dev/null; docker volume rm -f "${SMOKE_VOLS[@]}" >/dev/null 2>&1 || true
 
 echo "== browser image: self-contained Chromium Headless Shell on DHI Debian 13"
 BR=(docker run --rm "${RO[@]}" --entrypoint bash "$browser" -c)
@@ -87,5 +104,25 @@ if docker run --rm --cap-drop ALL --security-opt no-new-privileges --security-op
   echo "ok    Chromium Headless Shell runs with its own sandbox on"
 else
   echo "::warning::Chromium Headless Shell did not run with its sandbox on on this host (check on a real sandbox: hermes-containers check)"
+fi
+
+if [ -n "$lightpanda" ]; then
+  echo "== lightpanda image: self-contained Lightpanda on DHI Debian 13"
+  LP=(docker run --rm "${RO[@]}" --entrypoint bash "$lightpanda" -c)
+  need "Lightpanda binary present" "${LP[@]}" 'test -x /usr/local/bin/lightpanda'
+  need "lightpanda version runs" "${LP[@]}" 'LIGHTPANDA_DISABLE_TELEMETRY=true /usr/local/bin/lightpanda version'
+  need "lightpanda entrypoint syntax is valid" "${LP[@]}" 'bash -n /opt/hermes-signal/bin/lightpanda-container-entry'
+  need "lightpanda serves CDP /json/version in read-only container" "${LP[@]}" '
+    LIGHTPANDA_DISABLE_TELEMETRY=true /usr/local/bin/lightpanda serve --host 127.0.0.1 --port 9222 --disable-metrics >/tmp/lp.log 2>&1 &
+    pid=$!; trap "kill $pid 2>/dev/null || true" EXIT
+    for _ in 1 2 3 4 5 6 7 8 9 10; do
+      if python3 -I -c "import urllib.request; b=urllib.request.urlopen(\"http://127.0.0.1:9222/json/version\", timeout=2).read(); assert b\"webSocketDebuggerUrl\" in b" 2>/dev/null; then
+        exit 0
+      fi
+      sleep 0.5
+    done
+    cat /tmp/lp.log >&2 || true
+    exit 1
+  '
 fi
 echo "smoke test passed"

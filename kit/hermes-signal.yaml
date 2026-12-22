@@ -52,12 +52,16 @@ args:
     buildArg: SIGNAL_IMAGE
   browserImage:
     default: docker.io/mcavage/hermes-signal-runtime:browser
-    description: Image for the browser container (DHI Debian 13 + Chromium). Must be public.
+    description: Image for the Chromium Headless Shell browser container (DHI Debian 13). Must be public.
     buildArg: BROWSER_IMAGE
+  lightpandaImage:
+    default: docker.io/mcavage/hermes-signal-runtime:lightpanda
+    description: Image for the optional Lightpanda browser container (DHI Debian 13 + Lightpanda). Must be public.
+    buildArg: LIGHTPANDA_IMAGE
   browser:
     default: "true"
-    enum: ["true", "false"]
-    description: Run the isolated Chromium browser container (default true; set false for leaner pulls and lower memory when you don't need browser tools)
+    enum: ["true", "chromium", "lightpanda", "false"]
+    description: Browser container mode — true/chromium (default, Chromium Headless Shell with real screenshots), lightpanda (~20 MB RAM, text-first DOM/JS, no pixel screenshots), or false (disabled)
     env: HERMES_KIT_BROWSER
   signalMode:
     default: note-to-self
@@ -196,8 +200,13 @@ capabilities:
           no root, no Docker, read-only system files (writable: `~/.hermes`,
           `~/workspace`, `/tmp`). Signal runs in a separate container
           (`hs-signal` at `http://signal:8080`) and (unless disabled via
-          `browser=false`) Chromium Headless Shell runs in another (`hs-browser`);
-          neither's data is reachable from here, and you shouldn't try.
+          `browser=false`) the browser runs in `hs-browser` (Chromium Headless
+          Shell by default, or Lightpanda if `HS_BROWSER_ENGINE=lightpanda` —
+          under Lightpanda work text-first, open one tab via `new_tab()` then
+          reuse it with `goto_url()`, and don't expect pixel screenshots).
+          Additional isolated sidecar containers (e.g. `gog`, `o365`) may also
+          be mounted as normal CLI commands on `PATH` whose credentials live
+          outside this container; never try to reach another container's files.
         - **Memory & cgroups:** `/sys/fs/cgroup/memory.max` inside this
           container is `hs-hermes`'s own share of the sandbox VM (not the whole
           VM). `hs-signal` and `hs-browser` have separate memory limits. If a
@@ -209,10 +218,16 @@ capabilities:
           skills, memories, cron, DBs) and working files in `~/workspace`. On
           cloud sandboxes with a persistent volume attached, the host admin
           plane automatically snapshots `~/.hermes` and compact `~/workspace`
-          files to `/var/lib/hermes-signal` (invisible from inside `hs-hermes`
-          by design) every 30 minutes and on stop/rotate, and restores them on
-          recreate. `~/.cache`, `~/.local`, and `~/.config` are local container
-          volumes only.
+          files (excluding `node_modules`, `.venv`, `__pycache__`, `.cache`) to
+          `/var/lib/hermes-signal` (invisible from inside `hs-hermes` by
+          design) every 30 minutes and on stop/rotate — even when
+          `autoUpdate=false` — and records the last snapshot timestamp and
+          workspace status in `~/.hermes/.last-save.json`. `~/.cache`,
+          `~/.local`, and `~/.config` are local container volumes only.
+        - **Pluggable CLI sidecars:** Sidecars exposed as CLI shims (e.g.
+          `gog`) run in their own container via HTTP (`hs-cli-shim`) — stdout
+          and stderr are buffered until completion, there is no PTY, and file
+          paths refer to the sidecar's filesystem rather than `~/workspace`.
         - **Updates & gateway:** The admin plane checks daily at 00:30 Pacific
           (configurable via `autoUpdateTime`/`autoUpdateTz`) for updated
           container images (and notifies the operator on Signal if the root VM

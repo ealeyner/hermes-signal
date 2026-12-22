@@ -6,28 +6,28 @@
 # each built FROM a Docker Hardened Images base:
 #
 #   hs-signal   signal-cli (DHI Java 25). Owns the Signal identity keys
-#               (bind-mounted directory only it can read). Serves the
-#               JSON-RPC/HTTP API to the hermes container only.
+#               (bind-mounted directory only it can read). Serves the filtered
+#               JSON-RPC/HTTP API to hs-hermes (172.30.0.10) only.
 #   hs-hermes   Hermes (DHI Python 3.14; immutable /opt/hermes-agent, writable
 #               user state in ~/.hermes). No Docker socket, no sudo, no
 #               capabilities, no signal-cli data.
-#   hs-browser  Optional (default on; kit arg browser=false skips it). Native
-#               Chromium on DHI Debian 13 with its own sandbox ON (seccomp
-#               profile), throwaway tmpfs profile, and NONE of Hermes's files.
-#               Hermes drives it over DevTools (CDP).
+#   hs-browser  Optional (default chromium; kit arg browser=chromium|lightpanda|false).
+#               Chromium Headless Shell (with its own sandbox ON via seccomp) or
+#               Lightpanda on DHI Debian 13, throwaway tmpfs profile, zero Hermes
+#               files. Serves DevTools (CDP) to hs-hermes (172.30.0.10) only.
+#   hs-<name>   Optional pluggable sidecars from /etc/hermes-signal/sidecars.d/
+#               and /var/lib/hermes-signal/sidecars.d/.
 #
-# All sit on one bridge network whose only way out is the sandbox's egress
-# proxy (host firewall rules below), so the sandbox network policy and the
-# credential proxy apply to them. Hardening: read-only root filesystem, all
-# capabilities dropped, no-new-privileges, pids limits, non-root users.
-#
-#   hermes-containers up            (re)create and start active containers (every boot)
+#   hermes-containers up            (re)create and start active containers
 #   hermes-containers ensure        start them if they are not running
-#   hermes-containers run-hermes …  attach a session to Hermes (the `hermes` shim calls this)
-#   hermes-containers status | logs [signal|hermes|browser] | restart [signal|hermes|browser|all]
-#   hermes-containers shell [signal|hermes|browser]   shell in a container
+#   hermes-containers run-hermes …  attach a session to Hermes (called by `hermes`)
+#   hermes-containers status | logs [role] | restart [role|all] | shell [role]
+#   hermes-containers reconcile-sidecar <name> | remove-sidecar <name>
 #   hermes-containers down | check | upgrade
 set -uo pipefail
+ORIG_PWD="$PWD"
+cd /
+export PATH="/opt/hermes-signal/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
 . /opt/hermes-signal/bin/hermes-signal-lib
 export HOME="${HOME:-/home/agent}"
 
@@ -38,23 +38,30 @@ NET=hs-net
 SUBNET=172.30.0.0/24
 SIGNAL_DIR=/var/lib/hermes-signal/signal-cli
 WORKSPACE="${WORKSPACE_DIR:-/home/agent/workspace}"
-IMAGES_FILE="${HS_IMAGES_FILE:-/etc/hermes-signal/images}"   # written when the kit was built: WORKLOAD_IMAGE=, HERMES_IMAGE=, SIGNAL_IMAGE=, BROWSER_IMAGE=
+IMAGES_FILE="${HS_IMAGES_FILE:-/etc/hermes-signal/images}"
 CA=/etc/ssl/certs/ca-certificates.crt
+HS_LOCK_OPEN=0
+_HS_LOCK_HELD=0
 
 as_root() { if [ "$(id -u)" = 0 ]; then "$@"; else sudo -n "$@"; fi; }
-# image_ref workload|hermes|signal|browser
 image_ref() { sed -n "s/^$(echo "$1" | tr '[:lower:]' '[:upper:]')_IMAGE=//p" "$IMAGES_FILE" 2>/dev/null | head -n 1; }
 exists() { docker inspect "$1" >/dev/null 2>&1; }
 running() { [ "$(docker inspect -f '{{.State.Running}}' "$1" 2>/dev/null)" = true ]; }
 say() { echo "hermes-containers: $*" >&2; }
 
+browser_role() {
+  if [ "$(browser_mode)" = "lightpanda" ]; then echo "lightpanda"; else echo "browser"; fi
+}
+
 active_roles() {
   if browser_enabled; then
-    printf '%s\n' hermes signal browser
+    printf '%s\n' hermes signal "$(browser_role)"
   else
     printf '%s\n' hermes signal
   fi
 }
+
+sidecar_ctr() { printf 'hs-%s' "$1"; }
 
 wait_engine() {
   local _
@@ -69,18 +76,35 @@ proxy_port() {
   local p; p="$(proxy_url)"; p="${p##*:}"; p="${p%%/*}"
   [[ "$p" =~ ^[0-9]+$ ]] && echo "$p" || echo 3128
 }
-# The IPv4 address the sandbox egress proxy answers on. Local sandboxes name it
-# (gateway.docker.internal, reachable via the default gateway); cloud sandboxes
-# give a literal address (a virtual IP routed via the default gateway).
+
+# The IPv4 address the sandbox egress proxy answers on. Fail closed if a proxy
+# host was configured but cannot be resolved instead of silently opening the
+# default gateway.
 proxy_ip() {
-  local h; h="$(proxy_host)"
-  if [[ "$h" =~ ^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$ ]]; then echo "$h"
-  else getent ahostsv4 "$h" 2>/dev/null | awk '{print $1; exit}' | grep . || gateway_ip; fi
+  local h resolved
+  h="$(proxy_host)"
+  if [ -z "$h" ]; then
+    gateway_ip
+    return
+  fi
+  if [[ "$h" =~ ^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+    echo "$h"
+    return
+  fi
+  resolved="$(getent ahostsv4 "$h" 2>/dev/null | awk '{print $1; exit}')"
+  if [ -n "$resolved" ]; then
+    echo "$resolved"
+  else
+    return 1
+  fi
 }
+
 # The containers may talk to each other and to the sandbox egress proxy, and to
 # nothing else: not the internet directly, not the sandbox's own services.
 apply_firewall() {
-  local gw port; gw="$(proxy_ip)"; port="$(proxy_port)"
+  local gw port
+  gw="$(proxy_ip)" || die "cannot resolve egress proxy host '$(proxy_host)'; refusing to start without egress rules"
+  port="$(proxy_port)"
   [ -n "$gw" ] || die "cannot determine the egress proxy address; refusing to start without egress rules"
   as_root sh -ec "
     iptables -N HS-FWD 2>/dev/null || true
@@ -95,18 +119,39 @@ apply_firewall() {
     iptables -A HS-IN -m conntrack --ctstate ESTABLISHED,RELATED -j RETURN
     iptables -A HS-IN -j DROP
     iptables -C INPUT -s $SUBNET -j HS-IN 2>/dev/null || iptables -I INPUT 1 -s $SUBNET -j HS-IN
+    # Fail closed on IPv6 forwarding/input from Docker bridges if ip6tables exists.
+    if command -v ip6tables >/dev/null 2>&1; then
+      ip6tables -N HS-FWD6 2>/dev/null || true
+      ip6tables -F HS-FWD6
+      ip6tables -A HS-FWD6 -m conntrack --ctstate ESTABLISHED,RELATED -j RETURN
+      ip6tables -A HS-FWD6 -j DROP
+      ip6tables -C DOCKER-USER -j HS-FWD6 2>/dev/null || ip6tables -I DOCKER-USER 1 -j HS-FWD6 2>/dev/null || true
+    fi
   " || die "could not install the egress firewall rules; refusing to start without them"
 }
 
 ensure_network() {
-  docker network inspect "$NET" >/dev/null 2>&1 || docker network create --subnet "$SUBNET" "$NET" >/dev/null
+  local cur_sub=""
+  if docker network inspect "$NET" >/dev/null 2>&1; then
+    cur_sub="$(docker network inspect -f '{{range .IPAM.Config}}{{.Subnet}}{{end}}' "$NET" 2>/dev/null || true)"
+    if [ "$cur_sub" = "$SUBNET" ]; then
+      return 0
+    fi
+    say "recreating network $NET (unexpected subnet '${cur_sub:-none}', expected $SUBNET)"
+    docker network rm "$NET" >/dev/null 2>&1 || die "could not replace misconfigured network $NET"
+  fi
+  docker network create --subnet "$SUBNET" "$NET" >/dev/null
 }
 
 # -e flags for variables that are set in this process.
 pass_env() { local v; for v in "$@"; do [ -n "${!v+x}" ] && printf -- '-e\n%s\n' "$v"; done; }
 
 common_flags() {
-  local gw; gw="$(proxy_ip)"
+  local gw base_no sc sc_list="" n
+  gw="$(proxy_ip)" || die "cannot resolve egress proxy host"
+  while IFS= read -r n; do
+    [ -n "$n" ] && sc_list="${sc_list:+$sc_list,}$n"
+  done < <(sidecar_names)
   printf '%s\n' \
     --init --restart unless-stopped \
     --network "$NET" --add-host "gateway.docker.internal:$gw" \
@@ -116,10 +161,10 @@ common_flags() {
     -v "$CA:$CA:ro" \
     -e "SSL_CERT_FILE=$CA" -e "REQUESTS_CA_BUNDLE=$CA" -e "CURL_CA_BUNDLE=$CA" -e "NODE_EXTRA_CA_CERTS=$CA"
   pass_env HTTPS_PROXY HTTP_PROXY https_proxy http_proxy NODE_USE_ENV_PROXY JAVA_TOOL_OPTIONS
-  # Names the proxy must not be used for: the other containers and the gateway.
-  printf -- '-e\nNO_PROXY=%s\n-e\nno_proxy=%s\n' \
-    "${NO_PROXY:-localhost,127.0.0.1}${NO_PROXY:+,}signal,hermes,browser,$HS_BROWSER_IP,gateway.docker.internal" \
-    "${NO_PROXY:-localhost,127.0.0.1}${NO_PROXY:+,}signal,hermes,browser,$HS_BROWSER_IP,gateway.docker.internal"
+  # Names the proxy must not be used for: the other containers, sidecars, and the gateway.
+  base_no="${NO_PROXY:-localhost,127.0.0.1}"
+  sc="${base_no},signal,hermes,browser,$HS_HERMES_IP,$HS_SIGNAL_IP,$HS_BROWSER_IP${sc_list:+,$sc_list},gateway.docker.internal"
+  printf -- '-e\nNO_PROXY=%s\n-e\nno_proxy=%s\n' "$sc" "$sc"
 }
 
 # Size container budgets to the sandbox VM so the 2 GB "Included" shape has headroom.
@@ -136,17 +181,38 @@ docker_create() {
   return "$rc"
 }
 
+# Generate or read a per-sandbox random bearer token for a sidecar bridge.
+# Stored root-owned (0600) in $HS_SIDECAR_TOKEN_DIR, never on agent-writable storage.
+sidecar_token() {
+  local name="$1" tf="$HS_SIDECAR_TOKEN_DIR/$1" tok=""
+  as_root install -d -m 0700 "$HS_SIDECAR_TOKEN_DIR" || return 1
+  if as_root test -s "$tf"; then
+    tok="$(as_root cat "$tf" 2>/dev/null | tr -d '[:space:]')"
+    [ -n "$tok" ] || return 1
+    printf '%s' "$tok"
+    return 0
+  fi
+  tok="$(python3 -I -c 'import secrets; print(secrets.token_urlsafe(32))')" || return 1
+  [ -n "$tok" ] || return 1
+  local tmp="${tf}.tmp.$$"
+  printf '%s\n' "$tok" | as_root tee "$tmp" >/dev/null || { as_root rm -f "$tmp"; return 1; }
+  as_root chmod 0600 "$tmp" || { as_root rm -f "$tmp"; return 1; }
+  as_root mv -f "$tmp" "$tf" || { as_root rm -f "$tmp"; return 1; }
+  printf '%s' "$tok"
+}
+
 create_signal() {
   # Each signal-cli process unpacks ~32 MB of libsignal (plus SQLite) into /tmp,
   # and `link` overlaps with the daemon: two copies don't fit in 64 MB.
   local img="$1" flags=() mem=512m tmpfs=128m; mapfile -t flags < <(common_flags)
   if low_mem; then mem=384m; fi
   docker_create --name "$HS_SIGNAL_CTR" "${flags[@]}" \
-    --hostname signal --network-alias signal \
+    --hostname signal --network-alias signal --ip "$HS_SIGNAL_IP" \
     --user 1001:1001 --memory "$mem" --pids-limit 256 \
     --tmpfs "/tmp:rw,exec,nosuid,size=$tmpfs" \
     -e MALLOC_ARENA_MAX=2 \
-    -e "HS_SIGNAL_MODE=${HERMES_KIT_SIGNAL_MODE:-note-to-self}" \
+    -e "HS_SIGNAL_MODE=$(signal_mode)" \
+    -e "HS_ALLOWED_CLIENT_IP=$HS_HERMES_IP" \
     -e HERMES_SIGNAL_ROLE=signal-container -e HOME=/tmp -e HS_SIGNAL_DATA=/data/signal-cli \
     -v "$SIGNAL_DIR:/data/signal-cli" \
     --entrypoint /opt/hermes-signal/bin/signal-container-entry \
@@ -156,8 +222,23 @@ create_signal() {
 hermes_host_dir() { readlink -f "$HERMES_HOME" 2>/dev/null || printf '%s' "$HERMES_HOME"; }
 
 create_browser() {
-  local img="$1" flags=() extra=() mem=1536m shm=512m tmpfs=512m oom_adj=300
+  local img="$1" mode flags=() extra=() mem=1536m shm=512m tmpfs=512m oom_adj=300
+  mode="$(browser_mode)"
   mapfile -t flags < <(common_flags)
+  if [ "$mode" = "lightpanda" ]; then
+    mem=512m; tmpfs=64m; oom_adj=500
+    if low_mem; then mem=256m; fi
+    docker_create --name "$HS_BROWSER_CTR" "${flags[@]}" \
+      --hostname browser --network-alias browser --ip "$HS_BROWSER_IP" \
+      --user 1000:1000 --memory "$mem" --oom-score-adj "$oom_adj" --pids-limit 256 \
+      --tmpfs "/tmp:rw,nosuid,size=$tmpfs" \
+      -e HERMES_SIGNAL_ROLE=browser-container -e HOME=/tmp -e HS_BROWSER_IP="$HS_BROWSER_IP" \
+      -e "HS_ALLOWED_CLIENT_IP=$HS_HERMES_IP" \
+      -e LIGHTPANDA_DISABLE_TELEMETRY=true \
+      --entrypoint /opt/hermes-signal/bin/lightpanda-container-entry \
+      "$img"
+    return
+  fi
   # 768m gives heavy pages headroom (with chromium-headless-shell) while
   # oom-score-adj=500 ensures the browser is always reclaimed first if the
   # 2 GB VM ever feels global memory pressure.
@@ -169,13 +250,62 @@ create_browser() {
     --tmpfs "/tmp:rw,exec,nosuid,size=$tmpfs" \
     --security-opt seccomp=/etc/hermes-signal/seccomp-chromium.json \
     -e HERMES_SIGNAL_ROLE=browser-container -e HOME=/tmp -e HS_BROWSER_IP="$HS_BROWSER_IP" \
+    -e "HS_ALLOWED_CLIENT_IP=$HS_HERMES_IP" \
     "${extra[@]}" \
     --entrypoint /opt/hermes-signal/bin/browser-container-entry \
     "$img"
 }
 
+create_sidecar() {
+  local name="$1" ctr flags=() extra=() mem uid gid ddir kv v tok=""
+  sidecar_load "$name" || return 1
+  ctr="$(sidecar_ctr "$name")"
+  mapfile -t flags < <(common_flags)
+  mem="$SC_MEMORY"
+  if low_mem; then mem="$SC_MEMORY_LOW"; fi
+  uid="${SC_USER%:*}"; gid="${SC_USER#*:}"
+  if [ -n "$SC_DATA_MOUNT" ]; then
+    ddir="$HS_PERSIST_SIDECAR_DATA/$name"
+    as_root install -d -m 0755 "$HS_PERSIST_SIDECAR_DATA"
+    as_root install -d -o "$uid" -g "$gid" -m 0700 "$ddir"
+    as_root chown -R "$uid:$gid" "$ddir"
+    extra+=(-v "$ddir:$SC_DATA_MOUNT")
+  fi
+  for kv in "${SC_ENVS[@]}"; do
+    extra+=(-e "$kv")
+  done
+  for v in "${SC_PASS_ENVS[@]}"; do
+    [ -n "${!v+x}" ] && extra+=(-e "$v")
+  done
+  if [ "${#SC_CLI_SHIMS[@]}" -gt 0 ]; then
+    tok="$(sidecar_token "$name")" || die "failed to initialize bridge token for sidecar $name"
+    [ -n "$tok" ] || die "empty bridge token for sidecar $name"
+    extra+=(-e HS_BRIDGE_TOKEN)
+  fi
+  (
+    [ -n "$tok" ] && export HS_BRIDGE_TOKEN="$tok"
+    docker_create --name "$ctr" "${flags[@]}" \
+      --hostname "$name" --network-alias "$name" \
+      --user "$SC_USER" --memory "$mem" --pids-limit "$SC_PIDS_LIMIT" \
+      --tmpfs "/tmp:rw,nosuid,size=$SC_TMPFS_SIZE" \
+      -e "HERMES_SIGNAL_ROLE=sidecar-container" -e "HS_SIDECAR_NAME=$name" -e HOME=/tmp \
+      -e "HS_ALLOWED_CLIENT_IP=$HS_HERMES_IP" \
+      "${extra[@]}" \
+      "$SC_IMAGE"
+  )
+}
+
+# Only forward provider/GitHub variables that are sbx proxy placeholders (never
+# leak real host API keys into hs-hermes accidentally).
+is_proxy_placeholder() {
+  case "${1:-}" in
+    proxy-managed|gho_sbxproxy*|sbx_proxy*|sbx-proxy*) return 0 ;;
+    *) return 1 ;;
+  esac
+}
+
 create_hermes() {
-  local img="$1" hdir flags=() extra=() cred_vars=() v mem_mb mem shm=256m tmpfs=512m
+  local img="$1" hdir flags=() extra=() cred_vars=() sc kv cmd skey tkey tok v mem_mb mem shm=256m tmpfs=512m
   hdir="$(hermes_host_dir)"
   mapfile -t flags < <(common_flags)
   mem_mb="$(host_mem_mb)"
@@ -186,40 +316,75 @@ create_hermes() {
   fi
   if browser_enabled; then
     extra+=(-e "BROWSER_CDP_URL=http://$HS_BROWSER_IP:9222")
+    extra+=(-e "HS_BROWSER_ENGINE=$(browser_mode)")
   fi
   [ -d "$WORKSPACE" ] && extra+=(-v "$WORKSPACE:$WORKSPACE" -w "$WORKSPACE")
   [ -d /usr/share/docker-managed ] && extra+=(-v /usr/share/docker-managed:/usr/share/docker-managed:ro)
   [ -f "$HOME/AGENTS.md" ] && extra+=(-v "$HOME/AGENTS.md:$HOME/AGENTS.md:ro")
   # Share the host sandbox's statically linked GitHub CLI read-only when present.
   [ -x /usr/bin/gh ] && extra+=(-v /usr/bin/gh:/usr/local/bin/gh:ro)
+  # Wire configured sidecar envs, shims, and per-sidecar bearer tokens into hs-hermes.
+  local token_exports=()
+  while IFS= read -r sc; do
+    [ -n "$sc" ] || continue
+    sidecar_load "$sc" || continue
+    for kv in "${SC_HERMES_ENVS[@]}"; do
+      extra+=(-e "$kv")
+    done
+    if [ "${#SC_CLI_SHIMS[@]}" -gt 0 ] && [ -x /opt/hermes-signal/bin/hs-cli-shim ]; then
+      tok="$(sidecar_token "$sc")" || die "failed to read bridge token for sidecar $sc"
+      [ -n "$tok" ] || die "empty bridge token for sidecar $sc"
+      for cmd in "${SC_CLI_SHIMS[@]}"; do
+        skey="$(sidecar_shim_env_key "$cmd")"
+        tkey="$(sidecar_shim_token_key "$cmd")"
+        extra+=(-v "/opt/hermes-signal/bin/hs-cli-shim:/usr/local/bin/${cmd}:ro")
+        extra+=(-e "${skey}=http://${sc}:${SC_PORT}/exec")
+        extra+=(-e "$tkey")
+        token_exports+=("${tkey}=${tok}")
+      done
+    fi
+  done < <(sidecar_names)
   mapfile -t -O "${#extra[@]}" extra < <(pass_env \
-    HERMES_KIT_AUTOUPDATE HERMES_KIT_SKILLS_REPO HERMES_KIT_SKILLS_REF \
-    GH_TOKEN GITHUB_TOKEN DOCKER_INFERENCE_TOKEN \
-    OPENAI_API_KEY ANTHROPIC_API_KEY GEMINI_API_KEY GOOGLE_GENERATIVE_AI_API_KEY)
-  # Forward sbx proxy credential mode indicators (SBX_CRED_*_MODE) so Hermes
-  # and CLI tooling can see which services are proxy-authenticated.
+    HERMES_KIT_AUTOUPDATE HERMES_KIT_AUTOUPDATE_TIME HERMES_KIT_AUTOUPDATE_TZ \
+    HERMES_KIT_SKILLS_REPO HERMES_KIT_SKILLS_REF)
+  # Forward sbx proxy credential placeholders (only placeholder values, never raw keys).
+  for v in GH_TOKEN GITHUB_TOKEN DOCKER_INFERENCE_TOKEN \
+           OPENAI_API_KEY ANTHROPIC_API_KEY GEMINI_API_KEY GOOGLE_GENERATIVE_AI_API_KEY; do
+    if [ -n "${!v:-}" ] && is_proxy_placeholder "${!v}"; then
+      extra+=(-e "$v")
+    fi
+  done
+  # Forward sbx proxy credential mode indicators (SBX_CRED_*_MODE).
   mapfile -t cred_vars < <(compgen -e SBX_CRED_ 2>/dev/null || true)
   for v in "${cred_vars[@]}"; do
     [ -n "$v" ] && extra+=(-e "$v")
   done
-  # Many tools check GITHUB_TOKEN while sbx sets GH_TOKEN to its proxy placeholder.
-  if [ -n "${GH_TOKEN:-}" ] && [ -z "${GITHUB_TOKEN:-}" ]; then
+  # Mirror proxy-placeholder GH_TOKEN into GITHUB_TOKEN when GITHUB_TOKEN is unset.
+  if [ -n "${GH_TOKEN:-}" ] && [ -z "${GITHUB_TOKEN:-}" ] && is_proxy_placeholder "$GH_TOKEN"; then
     export GITHUB_TOKEN="$GH_TOKEN"
     extra+=(-e GITHUB_TOKEN)
   fi
-  docker_create --name "$HS_HERMES_CTR" "${flags[@]}" \
-    --hostname hermes --network-alias hermes \
-    --user 1000:1000 --memory "$mem" --pids-limit 2048 --shm-size "$shm" \
-    -e MALLOC_ARENA_MAX=2 \
-    -e AGENT_BROWSER_ARGS=--no-sandbox,--disable-dev-shm-usage \
-    --tmpfs "/tmp:rw,exec,nosuid,size=$tmpfs" \
-    -e HERMES_SIGNAL_ROLE=hermes-container -e HOME="$HOME" -e HERMES_HOME="$HERMES_HOME" \
-    -e SIGNAL_HTTP_URL=http://signal:8080 \
-    -v "$hdir:$HERMES_HOME" \
-    -v hs-cache:"$HOME/.cache" -v hs-local:"$HOME/.local" -v hs-config:"$HOME/.config" \
-    "${extra[@]}" \
-    --entrypoint /opt/hermes-signal/bin/hermes-container-entry \
-    "$img"
+  (
+    if [ "${#token_exports[@]}" -gt 0 ]; then
+      local te
+      for te in "${token_exports[@]}"; do
+        export "$te"
+      done
+    fi
+    docker_create --name "$HS_HERMES_CTR" "${flags[@]}" \
+      --hostname hermes --network-alias hermes --ip "$HS_HERMES_IP" \
+      --user 1000:1000 --memory "$mem" --pids-limit 2048 --shm-size "$shm" \
+      -e MALLOC_ARENA_MAX=2 \
+      -e AGENT_BROWSER_ARGS=--no-sandbox,--disable-dev-shm-usage \
+      --tmpfs "/tmp:rw,exec,nosuid,size=$tmpfs" \
+      -e HERMES_SIGNAL_ROLE=hermes-container -e HOME="$HOME" -e HERMES_HOME="$HERMES_HOME" \
+      -e SIGNAL_HTTP_URL=http://signal:8080 \
+      -v "$hdir:$HERMES_HOME" \
+      -v hs-cache:"$HOME/.cache" -v hs-local:"$HOME/.local" -v hs-config:"$HOME/.config" \
+      "${extra[@]}" \
+      --entrypoint /opt/hermes-signal/bin/hermes-container-entry \
+      "$img"
+  )
 }
 
 wait_hermes_ready() {
@@ -235,44 +400,62 @@ wait_hermes_ready() {
 
 lock_up() {
   exec 8>/tmp/hermes-containers-up.lock
+  HS_LOCK_OPEN=1
   if ! flock -n 8; then
     echo "hermes-containers: the containers are starting or updating (first start pulls images); waiting ..." >&2
     flock 8
   fi
 }
-unlock_all() { exec 8>&- 2>/dev/null || true; }
 
-persist_browser_choice() {
-  as_root install -d -m 0755 "$HS_LOCAL_STATE_DIR"
-  if browser_enabled; then
-    printf 'true\n' | as_root tee "$HS_BROWSER_STATE_FILE" >/dev/null
-  else
-    printf 'false\n' | as_root tee "$HS_BROWSER_STATE_FILE" >/dev/null
+unlock_all() {
+  if [ "${HS_LOCK_OPEN:-0}" = 1 ]; then
+    exec 8>&-
+    HS_LOCK_OPEN=0
   fi
 }
 
+persist_choices() {
+  as_root install -d -m 0755 "$HS_LOCAL_STATE_DIR"
+  printf '%s\n' "$(browser_mode)" | as_root tee "$HS_BROWSER_STATE_FILE" >/dev/null
+  printf '%s\n' "$(signal_mode)" | as_root tee "$HS_SIGNAL_MODE_FILE" >/dev/null
+}
+
 cmd_up() {
-  local role himg simg bimg=""
+  local role brole himg simg bimg="" sc scs=()
   himg="$(image_ref hermes)"; simg="$(image_ref signal)"
   [ -n "$himg" ] && [ -n "$simg" ] || die "no image references (expected $IMAGES_FILE, written when the kit was built)"
   if browser_enabled; then
-    bimg="$(image_ref browser)"
-    [ -n "$bimg" ] || die "no BROWSER_IMAGE reference in $IMAGES_FILE"
+    brole="$(browser_role)"
+    bimg="$(image_ref "$brole")"
+    [ -n "$bimg" ] || die "no $(echo "$brole" | tr '[:lower:]' '[:upper:]')_IMAGE reference in $IMAGES_FILE"
   fi
-  persist_browser_choice
+  sidecar_check_conflicts || die "conflicting sidecar configuration"
+  persist_choices
   wait_engine
   local pids=() ref pid roles=()
   mapfile -t roles < <(active_roles)
+  mapfile -t scs < <(sidecar_names)
   for role in "${roles[@]}"; do
     ref="$(image_ref "$role")"
     if ! docker image inspect "$ref" >/dev/null 2>&1; then
       say "pulling the $role image (first start only) ..."
       if low_mem; then
-        # Pull sequentially on 2 GB VMs so dockerd doesn't decompress multiple images at once.
         docker pull -q "$ref" >/dev/null \
           || die "could not pull $ref. A locally built image can't be used here: the sandbox's Docker engine only sees registries."
       else
         docker pull -q "$ref" >/dev/null & pids+=($!)
+      fi
+    fi
+  done
+  for sc in "${scs[@]}"; do
+    [ -n "$sc" ] || continue
+    sidecar_load "$sc" || die "invalid sidecar config for $sc"
+    if ! docker image inspect "$SC_IMAGE" >/dev/null 2>&1; then
+      say "pulling sidecar $sc image ($SC_IMAGE) ..."
+      if low_mem; then
+        docker pull -q "$SC_IMAGE" >/dev/null || die "could not pull sidecar image $SC_IMAGE"
+      else
+        docker pull -q "$SC_IMAGE" >/dev/null & pids+=($!)
       fi
     fi
   done
@@ -282,53 +465,120 @@ cmd_up() {
   ensure_network
   apply_firewall
   as_root install -d -m 0755 /var/lib/hermes-signal "$HS_LOCAL_STATE_DIR"
-  # The Signal identity keys live on the sandbox's own disk (or a dedicated
-  # cloud volume mounted here), never inside hs-hermes. Ensure uid 1001 owns
-  # everything inside in case a cloud volume snapshot restored root ownership.
   as_root install -d -o 1001 -g 1001 -m 0700 "$SIGNAL_DIR"
   as_root chown -R 1001:1001 "$SIGNAL_DIR"
   as_root install -d -o 1000 -g 1000 -m 0700 "$HS_AUTOUPDATE_DIR"
-  # Create bind sources as the agent user: Docker would create missing ones as root.
   mkdir -p "$HERMES_HOME/logs"
-  docker rm -f "$HS_HERMES_CTR" "$HS_BROWSER_CTR" "$HS_SIGNAL_CTR" >/dev/null 2>&1 || true
+  local rm_ctrs=("$HS_HERMES_CTR" "$HS_BROWSER_CTR" "$HS_SIGNAL_CTR")
+  for sc in "${scs[@]}"; do [ -n "$sc" ] && rm_ctrs+=("$(sidecar_ctr "$sc")"); done
+  docker rm -f "${rm_ctrs[@]}" >/dev/null 2>&1 || true
   create_signal "$simg" || die "could not create the signal container"
   if browser_enabled; then
     create_browser "$bimg" || die "could not create the browser container"
   fi
+  for sc in "${scs[@]}"; do
+    [ -n "$sc" ] || continue
+    create_sidecar "$sc" || die "could not create sidecar container hs-$sc"
+  done
   create_hermes "$himg" || die "could not create the hermes container"
   docker start "$HS_SIGNAL_CTR" >/dev/null || die "could not start the signal container"
   if browser_enabled; then
     docker start "$HS_BROWSER_CTR" >/dev/null || die "could not start the browser container"
   fi
+  local started_sc=()
+  for sc in "${scs[@]}"; do
+    [ -n "$sc" ] || continue
+    docker start "$(sidecar_ctr "$sc")" >/dev/null || die "could not start sidecar container hs-$sc"
+    started_sc+=("$(sidecar_ctr "$sc")")
+  done
   docker start "$HS_HERMES_CTR" >/dev/null || die "could not start the hermes container"
-  # The engine's store is small; drop images nothing uses any more (old kit versions).
-  docker image prune -af >/dev/null 2>&1 || true
+  # Prune only dangling layers (keep previous tagged images for rollback).
+  docker image prune -f >/dev/null 2>&1 || true
+  local sc_note=""
+  [ "${#started_sc[@]}" -gt 0 ] && sc_note=", ${started_sc[*]}"
   if browser_enabled; then
-    wait_hermes_ready && echo "containers up: $HS_SIGNAL_CTR, $HS_BROWSER_CTR, $HS_HERMES_CTR"
+    wait_hermes_ready && echo "containers up: $HS_SIGNAL_CTR, $HS_BROWSER_CTR ($(browser_mode)), $HS_HERMES_CTR${sc_note}"
   else
-    wait_hermes_ready && echo "containers up: $HS_SIGNAL_CTR, $HS_HERMES_CTR (browser disabled)"
+    wait_hermes_ready && echo "containers up: $HS_SIGNAL_CTR, $HS_HERMES_CTR (browser disabled)${sc_note}"
   fi
+}
+
+# Reconcile a single sidecar + hs-hermes without touching hs-signal or hs-browser.
+cmd_reconcile_sidecar() {
+  local name="${1:-}" himg ctr
+  [ -n "$name" ] || die "usage: reconcile-sidecar <name>"
+  sidecar_check_conflicts || die "conflicting sidecar configuration"
+  sidecar_load "$name" || die "invalid sidecar config for $name"
+  himg="$(image_ref hermes)"
+  [ -n "$himg" ] || die "no HERMES_IMAGE reference in $IMAGES_FILE"
+  wait_engine
+  ensure_network
+  apply_firewall
+  if ! docker image inspect "$SC_IMAGE" >/dev/null 2>&1; then
+    say "pulling sidecar $name image ($SC_IMAGE) ..."
+    docker pull -q "$SC_IMAGE" >/dev/null || die "could not pull sidecar image $SC_IMAGE"
+  fi
+  ctr="$(sidecar_ctr "$name")"
+  docker rm -f "$ctr" >/dev/null 2>&1 || true
+  create_sidecar "$name" || die "could not create sidecar container $ctr"
+  docker start "$ctr" >/dev/null || die "could not start sidecar container $ctr"
+  # Recreate only hs-hermes so updated NO_PROXY, HERMES_ENV, and CLI shims attach.
+  docker rm -f "$HS_HERMES_CTR" >/dev/null 2>&1 || true
+  create_hermes "$himg" || die "could not recreate $HS_HERMES_CTR"
+  docker start "$HS_HERMES_CTR" >/dev/null || die "could not start $HS_HERMES_CTR"
+  wait_hermes_ready && echo "sidecar reconciled: $ctr (+ $HS_HERMES_CTR)"
+}
+
+cmd_remove_sidecar() {
+  local name="${1:-}" himg ctr
+  [ -n "$name" ] || die "usage: remove-sidecar <name>"
+  sidecar_valid_name "$name" || die "invalid sidecar name '$name'"
+  himg="$(image_ref hermes)"
+  wait_engine
+  ctr="$(sidecar_ctr "$name")"
+  docker rm -f "$ctr" >/dev/null 2>&1 || true
+  as_root rm -f "$HS_SIDECAR_TOKEN_DIR/$name" 2>/dev/null || true
+  if [ -n "$himg" ] && exists "$HS_HERMES_CTR"; then
+    docker rm -f "$HS_HERMES_CTR" >/dev/null 2>&1 || true
+    create_hermes "$himg" || die "could not recreate $HS_HERMES_CTR"
+    docker start "$HS_HERMES_CTR" >/dev/null || die "could not start $HS_HERMES_CTR"
+    wait_hermes_ready || true
+  fi
+  echo "sidecar removed: $ctr"
 }
 
 cmd_ensure() {
-  [ -n "${HS_LOCKED:-}" ] || { lock_up; HS_LOCKED=1; }
+  local sc scs=() missing=0
+  if [ "$_HS_LOCK_HELD" != 1 ]; then lock_up; _HS_LOCK_HELD=1; fi
+  mapfile -t scs < <(sidecar_names)
   if ! exists "$HS_HERMES_CTR" || ! exists "$HS_SIGNAL_CTR" || { browser_enabled && ! exists "$HS_BROWSER_CTR"; }; then
+    missing=1
+  fi
+  for sc in "${scs[@]}"; do
+    [ -n "$sc" ] && ! exists "$(sidecar_ctr "$sc")" && missing=1
+  done
+  if [ "$missing" = 1 ]; then
     cmd_up
-    return
+    return $?
   fi
   wait_engine
-  running "$HS_SIGNAL_CTR" || docker start "$HS_SIGNAL_CTR" >/dev/null
+  apply_firewall
+  running "$HS_SIGNAL_CTR" || docker start "$HS_SIGNAL_CTR" >/dev/null || die "could not start $HS_SIGNAL_CTR"
   if browser_enabled; then
-    running "$HS_BROWSER_CTR" || docker start "$HS_BROWSER_CTR" >/dev/null
+    running "$HS_BROWSER_CTR" || docker start "$HS_BROWSER_CTR" >/dev/null || die "could not start $HS_BROWSER_CTR"
   fi
-  running "$HS_HERMES_CTR" || docker start "$HS_HERMES_CTR" >/dev/null
-  wait_hermes_ready || true
+  for sc in "${scs[@]}"; do
+    [ -n "$sc" ] || continue
+    running "$(sidecar_ctr "$sc")" || docker start "$(sidecar_ctr "$sc")" >/dev/null || die "could not start hs-$sc"
+  done
+  running "$HS_HERMES_CTR" || docker start "$HS_HERMES_CTR" >/dev/null || die "could not start $HS_HERMES_CTR"
+  wait_hermes_ready
 }
 
 cmd_run_hermes() {
-  cmd_ensure >&2
+  cmd_ensure >&2 || true
   unlock_all
-  local tty=() cwd="$PWD" e envs=()
+  local tty=() cwd="$ORIG_PWD" e envs=()
   if [ -t 0 ] && [ -t 1 ]; then tty=(-it); elif [ ! -t 0 ]; then tty=(-i); fi
   case "$cwd" in "$WORKSPACE"|"$WORKSPACE"/*|"$HERMES_HOME"|"$HERMES_HOME"/*|"$HOME"|"$HOME"/*) ;; *) cwd="$HOME" ;; esac
   [ -d "$cwd" ] || cwd="$HOME"
@@ -337,8 +587,9 @@ cmd_run_hermes() {
 }
 
 cmd_status() {
-  local c ctrs=("$HS_HERMES_CTR" "$HS_SIGNAL_CTR") avail_mb
+  local c sc ctrs=("$HS_HERMES_CTR" "$HS_SIGNAL_CTR") avail_mb
   browser_enabled && ctrs+=("$HS_BROWSER_CTR")
+  while IFS= read -r sc; do [ -n "$sc" ] && ctrs+=("$(sidecar_ctr "$sc")"); done < <(sidecar_names)
   docker ps -a --filter "name=^hs-" --format 'table {{.Names}}\t{{.Status}}\t{{.Image}}' 2>/dev/null
   echo
   avail_mb="$(awk '/^MemAvailable:/ { printf "%d\n", $2 / 1024; exit }' /proc/meminfo 2>/dev/null || echo '?')"
@@ -358,6 +609,10 @@ cmd_status() {
       ' 2>/dev/null || printf '  %-11s (cgroup stats unavailable)\n' "$c"
     fi
   done
+  if [ -r "$HS_PERSIST_META" ]; then
+    echo
+    printf 'Last cloud snapshot: %s\n' "$(cat "$HS_PERSIST_META" 2>/dev/null || true)"
+  fi
   echo
   if exists "$HS_HERMES_CTR" && running "$HS_HERMES_CTR"; then
     docker exec "$HS_HERMES_CTR" supervisorctl -c /etc/hermes-signal/supervisord-hermes.conf status 2>/dev/null
@@ -367,51 +622,80 @@ cmd_status() {
   return 0
 }
 
-cmd_down() { docker rm -f "$HS_HERMES_CTR" "$HS_BROWSER_CTR" "$HS_SIGNAL_CTR" >/dev/null 2>&1 || true; echo "containers removed (state lives in the volumes)"; }
+cmd_down() {
+  local sc ctrs=("$HS_HERMES_CTR" "$HS_BROWSER_CTR" "$HS_SIGNAL_CTR")
+  while IFS= read -r sc; do [ -n "$sc" ] && ctrs+=("$(sidecar_ctr "$sc")"); done < <(sidecar_names)
+  while IFS= read -r sc; do
+    [ -n "$sc" ] && ctrs+=("$sc")
+  done < <(docker ps -a --filter "name=^hs-" --format '{{.Names}}' 2>/dev/null || true)
+  docker rm -f "${ctrs[@]}" >/dev/null 2>&1 || true
+  echo "containers removed (state lives in the volumes)"
+}
 
 cmd_restart() {
-  case "${1:-all}" in
+  local target="${1:-all}" sc ctrs=()
+  case "$target" in
     signal) docker restart "$HS_SIGNAL_CTR" >/dev/null ;;
     hermes) docker restart "$HS_HERMES_CTR" >/dev/null ;;
     browser)
       browser_enabled || die "browser container is disabled (kit arg browser=false)"
       docker restart "$HS_BROWSER_CTR" >/dev/null ;;
     all)
-      if browser_enabled; then
-        docker restart "$HS_SIGNAL_CTR" "$HS_BROWSER_CTR" "$HS_HERMES_CTR" >/dev/null
+      ctrs=("$HS_SIGNAL_CTR")
+      browser_enabled && ctrs+=("$HS_BROWSER_CTR")
+      while IFS= read -r sc; do [ -n "$sc" ] && ctrs+=("$(sidecar_ctr "$sc")"); done < <(sidecar_names)
+      ctrs+=("$HS_HERMES_CTR")
+      docker restart "${ctrs[@]}" >/dev/null ;;
+    *)
+      if sidecar_conf_path "$target" >/dev/null 2>&1; then
+        docker restart "$(sidecar_ctr "$target")" >/dev/null
       else
-        docker restart "$HS_SIGNAL_CTR" "$HS_HERMES_CTR" >/dev/null
+        die "restart: signal|hermes|browser|<sidecar>|all"
       fi ;;
-    *) die "restart: signal|hermes|browser|all" ;;
   esac
 }
 
 cmd_logs() {
-  case "${1:-hermes}" in
+  local target="${1:-hermes}"
+  case "$target" in
     signal) exec docker logs --tail 100 -f "$HS_SIGNAL_CTR" ;;
     hermes) exec docker logs --tail 100 -f "$HS_HERMES_CTR" ;;
     browser)
       browser_enabled || die "browser container is disabled (kit arg browser=false)"
       exec docker logs --tail 100 -f "$HS_BROWSER_CTR" ;;
-    *) die "logs: signal|hermes|browser" ;;
+    *)
+      if sidecar_conf_path "$target" >/dev/null 2>&1; then
+        exec docker logs --tail 100 -f "$(sidecar_ctr "$target")"
+      else
+        die "logs: signal|hermes|browser|<sidecar>"
+      fi ;;
   esac
 }
 
 cmd_shell() {
-  case "${1:-hermes}" in
+  local target="${1:-hermes}"
+  case "$target" in
     signal) exec docker exec -it "$HS_SIGNAL_CTR" bash ;;
     hermes) exec docker exec -it "$HS_HERMES_CTR" bash ;;
     browser)
       browser_enabled || die "browser container is disabled (kit arg browser=false)"
-      exec docker exec -it "$HS_BROWSER_CTR" bash ;;
-    *) die "shell: signal|hermes|browser" ;;
+      exec docker exec -it "$HS_BROWSER_CTR" sh -c 'command -v bash >/dev/null && exec bash || exec sh' ;;
+    *)
+      if sidecar_conf_path "$target" >/dev/null 2>&1; then
+        exec docker exec -it "$(sidecar_ctr "$target")" sh -c 'command -v bash >/dev/null && exec bash || exec sh'
+      else
+        die "shell: signal|hermes|browser|<sidecar>"
+      fi ;;
   esac
 }
 
 # Prove the lockdown from the inside.
 cmd_check() {
-  local rc=0 c ctrs=("$HS_SIGNAL_CTR" "$HS_HERMES_CTR")
+  local rc=0 c sc bmode ctrs=("$HS_SIGNAL_CTR" "$HS_HERMES_CTR") scs=()
+  bmode="$(browser_mode)"
   browser_enabled && ctrs+=("$HS_BROWSER_CTR")
+  mapfile -t scs < <(sidecar_names)
+  for sc in "${scs[@]}"; do [ -n "$sc" ] && ctrs+=("$(sidecar_ctr "$sc")"); done
   chk() { if "${@:2}" >/dev/null 2>&1; then printf '  ok    %s\n' "$1"; else printf '  FAIL  %s\n' "$1"; rc=1; fi; }
   not() { ! "$@"; }
   for c in "${ctrs[@]}"; do
@@ -419,66 +703,117 @@ cmd_check() {
     chk "$c has no capabilities" test "$(docker inspect -f '{{len .HostConfig.CapAdd}}{{.HostConfig.CapDrop}}' "$c")" = "0[ALL]"
     chk "$c rootfs read-only" test "$(docker inspect -f '{{.HostConfig.ReadonlyRootfs}}' "$c")" = true
     chk "$c not privileged" test "$(docker inspect -f '{{.HostConfig.Privileged}}' "$c")" = false
-    chk "$c has no docker socket" not docker exec "$c" test -S /var/run/docker.sock
-    chk "$c runs as non-root" not test "$(docker exec "$c" id -u)" = 0
+    chk "$c has no docker socket" docker exec "$c" sh -c 'test ! -e /var/run/docker.sock'
+    chk "$c runs as non-root" docker exec "$c" sh -c 'u="$(id -u)"; case "$u" in ""|*[!0-9]*) exit 1 ;; esac; [ "$u" -gt 0 ]'
   done
-  chk "hermes cannot read the Signal data" not docker exec "$HS_HERMES_CTR" sh -c 'ls /data/signal-cli /var/lib/hermes-signal'
+  chk "hermes cannot read the Signal data" docker exec "$HS_HERMES_CTR" sh -c 'test ! -e /data/signal-cli && test ! -e /var/lib/hermes-signal'
   if browser_enabled; then
-    chk "browser has none of Hermes's files" not docker exec "$HS_BROWSER_CTR" sh -c 'ls /home/agent/.hermes /opt/hermes-agent /data'
-    # Wake on-demand Chromium via DevTools first, then verify its renderer sandbox.
-    chk "hermes drives the browser over DevTools" docker exec "$HS_HERMES_CTR" curl -fsS --noproxy '*' -m 45 -o /dev/null "http://$HS_BROWSER_IP:9222/json/version"
-    chk "browser keeps Chromium's own sandbox on" docker exec "$HS_BROWSER_CTR" sh -c 'for _ in 1 2 3 4 5; do n=0; for p in /proc/[0-9]*; do grep -q "type=renderer" $p/cmdline 2>/dev/null && { grep -q "Seccomp:.2" $p/status && n=$((n+1)); }; done; [ "$n" -gt 0 ] && exit 0; sleep 1; done; exit 1'
+    chk "browser has none of Hermes's files" docker exec "$HS_BROWSER_CTR" sh -c 'test ! -e /home/agent/.hermes && test ! -e /opt/hermes-agent && test ! -e /data'
+    chk "hermes drives the browser over DevTools ($bmode)" docker exec "$HS_HERMES_CTR" curl -fsS --noproxy '*' -m 45 -o /dev/null "http://$HS_BROWSER_IP:9222/json/version"
+    if [ "$bmode" = "chromium" ]; then
+      chk "browser keeps Chromium's own sandbox on" docker exec "$HS_BROWSER_CTR" sh -c 'for _ in 1 2 3 4 5; do n=0; for p in /proc/[0-9]*; do grep -q "type=renderer" "$p/cmdline" 2>/dev/null && grep -qE "^Seccomp:[[:space:]]*2$" "$p/status" && grep -qE "^NoNewPrivs:[[:space:]]*1$" "$p/status" && n=$((n+1)); done; [ "$n" -gt 0 ] && exit 0; sleep 1; done; exit 1'
+    fi
   fi
+  for sc in "${scs[@]}"; do
+    [ -n "$sc" ] || continue
+    sidecar_load "$sc" || continue
+    chk "sidecar $sc has none of Hermes's or Signal's files" docker exec "$(sidecar_ctr "$sc")" sh -c 'test ! -e /home/agent/.hermes && test ! -e /data/signal-cli && test ! -e /var/lib/hermes-signal'
+    chk "hermes resolves sidecar $sc" docker exec "$HS_HERMES_CTR" getent hosts "$sc"
+    if [ -n "$SC_PORT" ] && [ -n "$SC_HEALTH_PATH" ]; then
+      chk "sidecar $sc answers health check ($SC_HEALTH_PATH)" docker exec "$HS_HERMES_CTR" curl -fsS --noproxy '*' -m 10 -o /dev/null "http://${sc}:${SC_PORT}${SC_HEALTH_PATH}"
+    fi
+  done
   chk "hermes resolves the signal container" docker exec "$HS_HERMES_CTR" getent hosts signal
-  chk "direct internet from hermes is blocked" not docker exec "$HS_HERMES_CTR" curl -sS --noproxy '*' -m 6 -o /dev/null https://example.com
-  chk "direct internet from signal is blocked" not docker exec "$HS_SIGNAL_CTR" timeout 6 bash -c 'exec 3<>/dev/tcp/93.184.216.34/443'
-  chk "egress through the sandbox proxy works" docker exec "$HS_HERMES_CTR" curl -sS -m 15 -o /dev/null https://api.github.com
+  # Test direct internet block against a literal IP so DNS errors cannot mask a bypass.
+  chk "direct internet from hermes is blocked" docker exec "$HS_HERMES_CTR" sh -c 'curl -sS --noproxy "*" -m 5 -o /dev/null https://1.1.1.1 >/dev/null 2>&1; rc=$?; [ "$rc" -eq 28 ] || [ "$rc" -eq 7 ]'
+  chk "direct internet from signal is blocked" docker exec "$HS_SIGNAL_CTR" sh -c 'timeout 5 bash -c "exec 3<>/dev/tcp/93.184.216.34/443" >/dev/null 2>&1; rc=$?; [ "$rc" -eq 124 ] || [ "$rc" -eq 1 ]'
+  chk "egress through the sandbox proxy works" docker exec "$HS_HERMES_CTR" curl -fsS -m 15 -o /dev/null https://api.github.com
   return "$rc"
 }
 
 cmd_upgrade() {
-  # Re-resolve each active role's image to the newest published one, e.g.
-  # docker.io/ns/hermes-signal-runtime@sha256:… -> docker.io/ns/hermes-signal-runtime:hermes
-  local role cur repo ref digest new="" old_ids="" wimg bimg_cur roles=()
+  # Pull new images BEFORE tearing down the running generation so a network or
+  # registry error leaves the current working containers untouched.
+  local role cur repo ref digest new="" wimg bimg_cur lpimg_cur roles=() sc scs=() pulled_ok=1
   wait_engine
   wimg="$(image_ref workload)"
   bimg_cur="$(image_ref browser)"
+  lpimg_cur="$(image_ref lightpanda)"
   mapfile -t roles < <(active_roles)
-  for role in "${roles[@]}"; do
-    cur="$(image_ref "$role")"
-    old_ids="$old_ids $(docker image inspect -f '{{.Id}}' "$cur" 2>/dev/null || true)"
-  done
-  # The engine's store is small, so the old images go before the new ones come in.
-  # State lives in ~/.hermes and the Signal data directory.
-  cmd_down >/dev/null
-  # shellcheck disable=SC2086
-  docker rmi $old_ids >/dev/null 2>&1 || true
+  mapfile -t scs < <(sidecar_names)
+
+  # Attempt non-destructive pull first while running containers stay up.
   [ -n "$wimg" ] && new="WORKLOAD_IMAGE=${wimg}\n"
   for role in "${roles[@]}"; do
     cur="$(image_ref "$role")"; repo="${cur%%@*}"; repo="${repo%:*}"
     ref="$repo:$role"
-    docker pull -q "$ref" >/dev/null || die "could not pull $ref (retry with hermes-signal upgrade)"
+    if ! docker pull -q "$ref" >/dev/null 2>&1; then
+      pulled_ok=0
+      break
+    fi
     digest="$(docker image inspect -f '{{index .RepoDigests 0}}' "$ref" 2>/dev/null)"
     new="$new$(echo "$role" | tr '[:lower:]' '[:upper:]')_IMAGE=${digest:-$ref}\n"
   done
-  if ! browser_enabled && [ -n "$bimg_cur" ]; then
+
+  if [ "$pulled_ok" != 1 ]; then
+    # Disk may be full on a small VM: retry after pruning unused/old images,
+    # keeping current images file intact unless all pulls succeed.
+    say "initial pull failed (possibly low disk); pruning unused images and retrying ..."
+    docker image prune -af >/dev/null 2>&1 || true
+    new=""
+    [ -n "$wimg" ] && new="WORKLOAD_IMAGE=${wimg}\n"
+    for role in "${roles[@]}"; do
+      cur="$(image_ref "$role")"; repo="${cur%%@*}"; repo="${repo%:*}"
+      ref="$repo:$role"
+      docker pull -q "$ref" >/dev/null || die "could not pull $ref (existing containers untouched; retry with hermes-signal upgrade)"
+      digest="$(docker image inspect -f '{{index .RepoDigests 0}}' "$ref" 2>/dev/null)"
+      new="$new$(echo "$role" | tr '[:lower:]' '[:upper:]')_IMAGE=${digest:-$ref}\n"
+    done
+  fi
+
+  if [ "$(browser_mode)" != "chromium" ] && [ -n "$bimg_cur" ]; then
     new="${new}BROWSER_IMAGE=${bimg_cur}\n"
   fi
+  if [ "$(browser_mode)" != "lightpanda" ] && [ -n "$lpimg_cur" ]; then
+    new="${new}LIGHTPANDA_IMAGE=${lpimg_cur}\n"
+  fi
+  for sc in "${scs[@]}"; do
+    [ -n "$sc" ] || continue
+    sidecar_load "$sc" || continue
+    [ "$SC_AUTO_UPDATE" = "true" ] || continue
+    docker pull -q "$SC_IMAGE" >/dev/null || say "warning: could not refresh sidecar image $SC_IMAGE"
+  done
+
+  # Save previous images file for rollback if cmd_up fails. Run cmd_up in a
+  # subshell so a `die` inside cmd_up returns non-zero instead of aborting rollback.
+  local prev_images=""
+  prev_images="$(cat "$IMAGES_FILE" 2>/dev/null || true)"
   printf '%b' "$new" | as_root tee "$IMAGES_FILE" >/dev/null
   echo "images are now:"; sed 's/^/  /' "$IMAGES_FILE"
-  cmd_up
+  if ! ( cmd_up ); then
+    say "ERROR: upgrade failed to start new containers; rolling back to previous images ..."
+    if [ -n "$prev_images" ]; then
+      printf '%s\n' "$prev_images" | as_root tee "$IMAGES_FILE" >/dev/null
+      ( cmd_up ) || say "ERROR: rollback also failed; inspect docker ps -a and /tmp/hermes-containers.log"
+    fi
+    return 1
+  fi
+  # Drop unreferenced old images only after the new generation is verified up.
+  docker image prune -af >/dev/null 2>&1 || true
 }
 
 case "${1:-status}" in
-  up)         lock_up; HS_LOCKED=1; cmd_up ;;
-  ensure)     cmd_ensure ;;
-  run-hermes) shift; cmd_run_hermes "$@" ;;
-  status)     cmd_status ;;
-  down)       cmd_down ;;
-  restart)    shift; cmd_restart "$@" ;;
-  logs)       shift; cmd_logs "$@" ;;
-  shell)      shift; cmd_shell "$@" ;;
-  check)      cmd_check ;;
-  upgrade)    lock_up; HS_LOCKED=1; cmd_upgrade ;;
+  up)                lock_up; _HS_LOCK_HELD=1; cmd_up ;;
+  ensure)            cmd_ensure ;;
+  run-hermes)        shift; cmd_run_hermes "$@" ;;
+  status)            cmd_status ;;
+  down)              lock_up; _HS_LOCK_HELD=1; cmd_down ;;
+  restart)           shift; lock_up; _HS_LOCK_HELD=1; cmd_restart "$@" ;;
+  logs)              shift; cmd_logs "$@" ;;
+  shell)             shift; cmd_shell "$@" ;;
+  check)             cmd_check ;;
+  upgrade)           lock_up; _HS_LOCK_HELD=1; cmd_upgrade ;;
+  reconcile-sidecar) shift; lock_up; _HS_LOCK_HELD=1; cmd_reconcile_sidecar "$@" ;;
+  remove-sidecar)    shift; lock_up; _HS_LOCK_HELD=1; cmd_remove_sidecar "$@" ;;
   *) sed -n '2,/^set -uo/p' "$0" | sed 's/^# \{0,1\}//' | head -n 38; exit 2 ;;
 esac

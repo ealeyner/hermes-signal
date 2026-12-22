@@ -1,0 +1,60 @@
+#!/bin/bash
+# PID 1 child of the Lightpanda browser container: binds Lightpanda on loopback
+# (127.0.0.1:9223) behind caller-IP-gated cdp-forward on LISTEN_IP:9222 so only
+# hs-hermes (HS_ALLOWED_CLIENT_IP) can reach DevTools. All HTTP(S) traffic goes
+# through the sandbox egress proxy; libcurl honors CURL_CA_BUNDLE automatically.
+set -uo pipefail
+export HOME="${HOME:-/tmp}"
+export LIGHTPANDA_DISABLE_TELEMETRY=true
+
+LISTEN_IP="${HS_BROWSER_IP:-0.0.0.0}"
+PROXY="${HTTPS_PROXY:-${https_proxy:-${HTTP_PROXY:-${http_proxy:-}}}}"
+
+lp_args=(
+  serve
+  --host 127.0.0.1
+  --port 9223
+  --advertise-host "$LISTEN_IP"
+  --disable-metrics
+)
+if [ -n "$PROXY" ]; then
+  lp_args+=(--http-proxy "$PROXY")
+fi
+
+lp_pid=""
+fwd_pid=""
+stopping=0
+
+cleanup() {
+  stopping=1
+  [ -n "$fwd_pid" ] && kill -TERM "$fwd_pid" 2>/dev/null || true
+  [ -n "$lp_pid" ]  && kill -TERM "$lp_pid"  2>/dev/null || true
+  wait "$fwd_pid" "$lp_pid" 2>/dev/null || true
+  exit 0
+}
+trap cleanup TERM INT
+
+start_fwd() {
+  HS_BROWSER_MANAGED=0 python3 -I /opt/hermes-signal/bin/cdp-forward "$LISTEN_IP" 9222 127.0.0.1 9223 &
+  fwd_pid=$!
+}
+
+start_fwd
+
+while [ "$stopping" = 0 ]; do
+  if [ -z "$fwd_pid" ] || ! kill -0 "$fwd_pid" 2>/dev/null; then
+    start_fwd
+  fi
+  /usr/local/bin/lightpanda "${lp_args[@]}" &
+  lp_pid=$!
+  while [ "$stopping" = 0 ] && kill -0 "$lp_pid" 2>/dev/null; do
+    if [ -z "$fwd_pid" ] || ! kill -0 "$fwd_pid" 2>/dev/null; then
+      start_fwd
+    fi
+    sleep 2
+  done
+  wait "$lp_pid" || true
+  lp_pid=""
+  [ "$stopping" = 1 ] && break
+  sleep 2
+done

@@ -21,7 +21,8 @@
 #   --kit REF             Kit reference (default: mcavage/hermes-signal:latest)
 #   --allow-network HOST  Extra host[:port] the sandbox may reach (repeatable). Some
 #                         organizations only accept a sandbox's own rules at create
-#   --no-browser          Disable the Chromium container for leaner pulls/RAM
+#   --browser MODE        Browser mode: chromium (default) | lightpanda | false
+#   --no-browser          Disable the browser container (alias for --browser false)
 #   --signal-mode MODE    note-to-self (default) | all
 #   --skills-repo URL     Optional agentskills.io Git repo URL
 #   --skills-ref REF      Optional branch/tag for --skills-repo
@@ -62,7 +63,7 @@ detect_docker_user() {
   local cfg="${DOCKER_CONFIG:-$HOME/.docker}/config.json"
   local out u="" src=""
   if command -v python3 >/dev/null 2>&1; then
-    out="$(python3 - "$cfg" <<'PY' 2>/dev/null || true
+    out="$(python3 -I - "$cfg" <<'PY' 2>/dev/null || true
 import base64, json, os, shutil, subprocess, sys
 
 cfg_path = sys.argv[1]
@@ -162,6 +163,7 @@ while [ "$#" -gt 0 ]; do
     --ttl)            SANDBOX_TTL="${2:?--ttl requires a value}"; shift 2 ;;
     --kit)            SANDBOX_KIT="${2:?--kit requires a value}"; shift 2 ;;
     --allow-network)  ALLOW_NETWORK+=("${2:?--allow-network requires a host}"); shift 2 ;;
+    --browser)        BROWSER="${2:?--browser requires chromium|lightpanda|false}"; shift 2 ;;
     --no-browser)     BROWSER="false"; shift ;;
     --signal-mode)    SIGNAL_MODE="${2:?--signal-mode requires note-to-self|all}"; shift 2 ;;
     --skills-repo)    SKILLS_REPO="${2:?--skills-repo requires a URL}"; shift 2 ;;
@@ -178,6 +180,11 @@ while [ "$#" -gt 0 ]; do
     *) die "unknown option: $1 (see --help)" ;;
   esac
 done
+
+case "$BROWSER" in
+  true|chromium|lightpanda|false) ;;
+  *) die "--browser must be 'chromium', 'lightpanda', or 'false' (got '$BROWSER')" ;;
+esac
 
 case "$SIGNAL_MODE" in
   note-to-self|all) ;;
@@ -295,6 +302,9 @@ if [ "$DRY_RUN" = 1 ]; then
   printf '  sbx'
   printf ' %q' "${run_args[@]}"
   echo
+elif sbx --cloud inspect "$SANDBOX_NAME" >/dev/null 2>&1; then
+  ok "sandbox '$SANDBOX_NAME' already exists; resuming verification"
+  note "To recreate from scratch: sbx --cloud exec $SANDBOX_NAME hermes-signal save && sbx --cloud stop $SANDBOX_NAME && sbx --cloud rm --force $SANDBOX_NAME"
 else
   t0=$SECONDS
   if ! sbx "${run_args[@]}" >/dev/null; then
@@ -323,8 +333,8 @@ if [ "$WAIT_READY" = 1 ]; then
   else
     t0=$SECONDS
     sbx --cloud exec "$SANDBOX_NAME" /opt/hermes-signal/bin/hermes-containers ensure >/dev/null
-    if [ "$BROWSER" = "true" ]; then
-      ok "containers up: hs-hermes, hs-signal, hs-browser ($((SECONDS - t0))s)"
+    if [ "$BROWSER" != "false" ]; then
+      ok "containers up: hs-hermes, hs-signal, hs-browser ($BROWSER) ($((SECONDS - t0))s)"
     else
       ok "containers up: hs-hermes, hs-signal ($((SECONDS - t0))s)"
     fi
@@ -335,18 +345,28 @@ if [ "$WAIT_READY" = 1 ]; then
   if [ "$DRY_RUN" = 1 ]; then
     echo "  sbx --cloud exec $SANDBOX_NAME /opt/hermes-signal/bin/hermes-signal doctor"
   else
-    doc_out="$(sbx --cloud exec "$SANDBOX_NAME" /opt/hermes-signal/bin/hermes-signal doctor 2>&1 || true)"
-    # Separate expected pre-link Signal items from real failures.
-    real_fails="$(printf '%s\n' "$doc_out" \
-      | grep -E '^[[:space:]]*FAIL[[:space:]]' \
-      | grep -vE 'an account is linked|allowlist configured|signal-cli API answers Hermes' || true)"
+    doc_rc=0
+    doc_out="$(sbx --cloud exec "$SANDBOX_NAME" /opt/hermes-signal/bin/hermes-signal doctor 2>&1)" || doc_rc=$?
+    if [ -z "$doc_out" ] || ! grep -q '^Containers$' <<<"$doc_out"; then
+      echo "  ! Doctor failed to run cleanly (exit $doc_rc):" >&2
+      [ -n "$doc_out" ] && printf '%s\n' "$doc_out" | tail -n 15 | sed 's/^/    /' >&2
+      die "health verification failed; inspect with: sbx --cloud exec $SANDBOX_NAME hermes-signal doctor"
+    fi
+    # Separate expected pre-link Signal/gateway items from real failures.
     if grep -q 'ok[[:space:]]*an account is linked' <<<"$doc_out"; then
       SIGNAL_LINKED=1
+    fi
+    if [ "$SIGNAL_LINKED" = 1 ]; then
+      real_fails="$(printf '%s\n' "$doc_out" | grep -E '^[[:space:]]*FAIL[[:space:]]' || true)"
+    else
+      real_fails="$(printf '%s\n' "$doc_out" \
+        | grep -E '^[[:space:]]*FAIL[[:space:]]' \
+        | grep -vE 'an account is linked|allowlist configured|signal-cli API answers Hermes|gateway RUNNING|gateway process has HTTPS_PROXY' || true)"
     fi
     if [ -n "$real_fails" ]; then
       echo "  ! Some doctor checks failed:" >&2
       printf '%s\n' "$real_fails" | sed 's/^/    /' >&2
-      note "Run full diagnostics: sbx --cloud exec $SANDBOX_NAME hermes-signal doctor"
+      die "sandbox failed health checks (run: sbx --cloud exec $SANDBOX_NAME hermes-signal doctor)"
     elif [ "$SIGNAL_LINKED" = 1 ]; then
       ok "all checks green (containers, lockdown, Hermes, and Signal linked)"
     else
@@ -403,7 +423,11 @@ fi
 echo
 echo "Ready!"
 if [ "$SIGNAL_LINKED" = 1 ]; then
-  echo "  • Open Signal and text Note to Self — Hermes is already linked."
+  if [ "$SIGNAL_MODE" = "all" ]; then
+    echo "  • Signal is linked (mode=all) — message the bot from an allowed number."
+  else
+    echo "  • Open Signal and text Note to Self — Hermes is already linked."
+  fi
 else
   echo "  • Link Signal:  sbx --cloud exec -it $SANDBOX_NAME hermes-signal link +15551234567"
 fi

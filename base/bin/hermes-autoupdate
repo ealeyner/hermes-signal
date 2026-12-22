@@ -19,6 +19,8 @@
 #   hermes-autoupdate --now      run one check -> upgrade -> root-check cycle right now
 #   hermes-autoupdate --next     print the next scheduled maintenance window
 set -uo pipefail
+cd /
+export PATH="/opt/hermes-signal/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
 . /opt/hermes-signal/bin/hermes-signal-lib
 export HOME="${HOME:-/home/agent}"
 
@@ -113,7 +115,7 @@ remote_digest() {
   [[ "$r" == */* ]] || r="library/$r"
   tok="$(curl -fsSL --max-time 15 \
     "https://auth.docker.io/token?service=registry.docker.io&scope=repository:${r}:pull" 2>/dev/null \
-    | python3 -c 'import json, sys; print(json.load(sys.stdin).get("token", ""))' 2>/dev/null)" || return 1
+    | python3 -I -c 'import json, sys; print(json.load(sys.stdin).get("token", ""))' 2>/dev/null)" || return 1
   [ -n "$tok" ] || return 1
   curl -fsSI --max-time 15 \
     -H "Authorization: Bearer $tok" \
@@ -148,7 +150,7 @@ notify_operator_signal() {
     first_allowed="$(env_get SIGNAL_ALLOWED_USERS | cut -d',' -f1 | tr -d '[:space:]')"
     [[ "$first_allowed" =~ ^\+[1-9][0-9]{6,14}$ ]] && target="$first_allowed"
   fi
-  payload="$(python3 -c 'import json, sys; print(json.dumps({"jsonrpc":"2.0","method":"send","id":1,"params":{"account":sys.argv[1],"recipient":[sys.argv[2]],"message":sys.argv[3]}}))' "$acct" "$target" "$msg" 2>/dev/null)" || return 1
+  payload="$(python3 -I -c 'import json, sys; print(json.dumps({"jsonrpc":"2.0","method":"send","id":1,"params":{"account":sys.argv[1],"recipient":[sys.argv[2]],"message":sys.argv[3]}}))' "$acct" "$target" "$msg" 2>/dev/null)" || return 1
   resp="$(docker exec -i "$HS_SIGNAL_CTR" curl -fsS --noproxy '*' --max-time 15 \
     -H 'Content-Type: application/json' -d "$payload" \
     http://127.0.0.1:8081/api/v1/rpc 2>/dev/null)" || return 1
@@ -204,7 +206,13 @@ run_update() {
   fi
 
   local roles=(hermes signal) role ref repo cur_d new_d changed=()
-  browser_enabled && roles+=(browser)
+  if browser_enabled; then
+    if [ "$(browser_mode)" = "lightpanda" ]; then
+      roles+=(lightpanda)
+    else
+      roles+=(browser)
+    fi
+  fi
 
   for role in "${roles[@]}"; do
     ref="$(image_ref "$role")"
@@ -262,11 +270,10 @@ case "${1:-daemon}" in
     ;;
 esac
 
+AUTOUPDATE_ENABLED=1
 case "${HERMES_KIT_AUTOUPDATE:-true}" in
   false|0|no|off)
-    log "disabled (autoUpdate=false). Exiting."
-    rm -f "$HS_AUTOUPDATE_PID"
-    exit 0
+    AUTOUPDATE_ENABLED=0
     ;;
 esac
 
@@ -276,6 +283,16 @@ if ! flock -n 7; then
 fi
 echo "$$" > "$HS_AUTOUPDATE_PID"
 trap 'persist_vol_mounted && /opt/hermes-signal/bin/hermes-signal save --quiet 2>/dev/null || true; rm -f "$HS_AUTOUPDATE_PID"; exit 0' INT TERM EXIT
+
+if [ "$AUTOUPDATE_ENABLED" = 0 ]; then
+  log "auto-update disabled (autoUpdate=false); keeping periodic cloud-volume persistence active"
+  while :; do
+    if persist_vol_mounted && [ -d "$HERMES_HOME" ]; then
+      /opt/hermes-signal/bin/hermes-signal save --quiet 2>/dev/null || true
+    fi
+    sleep 1800 & wait $!
+  done
+fi
 
 # Schedule the upcoming 01:00 Pacific window (keep an existing valid future slot
 # so restarts don't lose a scheduled retry or manually-requested slot).

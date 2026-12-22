@@ -1,0 +1,56 @@
+name: ci
+
+# Fast per-PR and push validation gate: unit/security tests, syntax checks,
+# YAML schema validation, and shellcheck.
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Run unit & security contract tests
+        run: scripts/test-unit.sh
+      - name: Validate YAML files
+        run: |
+          python3 -I -B -c '
+          import glob, yaml
+          files = [
+              "kit/hermes-signal.yaml",
+              "kit-set/hermes-signal-with-inference.yaml",
+              "examples/sidecars/gog/kit/gog-mixin.yaml",
+              ".github/dependabot.yml",
+              *sorted(glob.glob(".github/workflows/*.yml")),
+          ]
+          for f in files:
+              yaml.safe_load(open(f))
+              print("yaml ok:", f)
+          '
+      - name: ShellCheck critical scripts
+        run: |
+          shellcheck -x -S error \
+            base/bin/hermes \
+            base/bin/hermes-autoupdate \
+            base/bin/hermes-bootstrap \
+            base/bin/hermes-container-entry \
+            base/bin/hermes-containers \
+            base/bin/hermes-gateway-run \
+            base/bin/hermes-services \
+            base/bin/hermes-signal \
+            base/bin/hermes-signal-lib \
+            base/bin/browser-container-entry \
+            base/bin/lightpanda-container-entry \
+            base/bin/signal-container-entry \
+            scripts/setup-cloud.sh \
+            scripts/setup-rotator.sh \
+            scripts/rotate-cloud-sandbox.sh \
+            scripts/smoke.sh \
+            scripts/test-unit.sh \
+            examples/sidecars/gog/entrypoint.sh

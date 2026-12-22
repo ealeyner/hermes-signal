@@ -1,5 +1,7 @@
 # Audit against Docker Sandboxes (December 2026)
 
+> **Historical note:** The audit log below records initial v3.0.0 kit conformance checks (pre-container-only / pre-Lightpanda / pre-sidecars). For current architecture, security controls, and test coverage see [`docs/architecture.md`](docs/architecture.md), [`docs/security.md`](docs/security.md), [`docs/sidecars.md`](docs/sidecars.md), and [`TESTING.md`](TESTING.md).
+
 Checked against: `sbx` v0.57.0 (v0.56.0 installed locally), Kit spec v3.0.0-m.14 and its `docker/sandbox-kit:3` frontend, the Kits docs, the capability-support page, and Hermes v1.0.7.
 
 ## Result

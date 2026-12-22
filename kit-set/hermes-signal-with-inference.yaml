@@ -39,8 +39,8 @@ args:
     env: HERMES_KIT_AUTOUPDATE_TZ
   browser:
     default: "true"
-    enum: ["true", "false"]
-    description: Run the isolated Chromium browser container (default true; set false for leaner pulls and lower memory)
+    enum: ["true", "chromium", "lightpanda", "false"]
+    description: Browser container mode — true/chromium (default, Chromium Headless Shell), lightpanda (~20 MB RAM, text-first DOM/JS), or false (disabled)
     env: HERMES_KIT_BROWSER
   signalMode:
     default: note-to-self
