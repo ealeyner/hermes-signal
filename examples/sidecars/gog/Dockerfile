@@ -20,6 +20,7 @@ RUN set -eux; \
     apt-get update && apt-get install -y --no-install-recommends \
       bash ca-certificates curl python3 \
  && rm -rf /var/lib/apt/lists/*; \
+    mkdir -p /usr/local/bin; \
     case "${TARGETARCH}" in \
       amd64) sha="${GOG_AMD64_SHA256}" ;; \
       arm64) sha="${GOG_ARM64_SHA256}" ;; \

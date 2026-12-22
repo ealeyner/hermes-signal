@@ -16,6 +16,7 @@ RUN set -eux; \
     apt-get update && apt-get install -y --no-install-recommends \
       bash ca-certificates curl \
  && rm -rf /var/lib/apt/lists/*; \
+    mkdir -p /usr/local/bin; \
     case "${TARGETARCH}" in \
       amd64) lp_arch="x86_64";  sha="${LIGHTPANDA_AMD64_SHA256}" ;; \
       arm64) lp_arch="aarch64"; sha="${LIGHTPANDA_ARM64_SHA256}" ;; \

@@ -1,14 +1,14 @@
 name: bump-deps
 
-# Weekly (Mondays 04:00 UTC, before the 05:23 UTC daily publish) + manual run:
+# Daily at 04:00 UTC (before the 05:23 UTC daily publish) + manual run:
 # checks checksum-pinned binary releases (signal-cli + libsignal, lightpanda,
-# gogcli) and the docker/inference mixin tag. Opens or updates a PR when
-# anything moves forward; merging to main triggers publish.yml (multi-arch
-# build + smoke tests + kit-tck).
+# gogcli) and the docker/inference mixin tag. Opens, approves, and squash-merges
+# a PR automatically so the 05:23 UTC publish.yml builds, smoke-tests on amd64
+# and arm64, validates with kit-tck, and publishes to Docker Hub.
 
 on:
   schedule:
-    - cron: "0 4 * * 1"
+    - cron: "0 4 * * *"
   workflow_dispatch:
 
 concurrency:
@@ -29,7 +29,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: python3 scripts/bump-deps.py --summary /tmp/bump-summary.md
 
-      - name: Open or update pull request
+      - name: Open, approve, and merge pull request
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
@@ -48,19 +48,21 @@ jobs:
           git push --force origin "$branch"
 
           body="$(cat <<EOF
-          Automated weekly bump of checksum-pinned upstream versions:
+          Automated daily bump of checksum-pinned upstream versions:
 
           $(cat /tmp/bump-summary.md)
 
-          Merging to \`main\` triggers \`publish.yml\` (multi-arch build, \`scripts/smoke.sh\`, and \`kit-tck validate\`).
+          The daily \`publish.yml\` run (05:23 UTC) builds, runs \`scripts/smoke.sh\` on \`amd64\` + \`arm64\`, validates with \`kit-tck\`, and publishes to Docker Hub.
           EOF
           )"
 
-          existing="$(gh pr list --head "$branch" --state open --json number --jq '.[0].number // empty')"
-          if [ -n "$existing" ]; then
-            gh pr edit "$existing" --body "$body"
-          elif ! gh pr create --base main --head "$branch" \
+          pr="$(gh pr list --head "$branch" --state open --json number --jq '.[0].number // empty')"
+          if [ -n "$pr" ]; then
+            gh pr edit "$pr" --body "$body"
+          else
+            url="$(gh pr create --base main --head "$branch" \
               --title "chore(deps): bump pinned upstream versions" \
-              --body "$body"; then
-            echo "::notice::Pushed $branch, but GitHub Actions is not allowed to create PRs in this repo yet. Enable Settings -> Actions -> General -> 'Allow GitHub Actions to create and approve pull requests', or open the PR manually."
+              --body "$body")"
+            pr="${url##*/}"
           fi
+          gh pr merge "$pr" --squash --delete-branch
