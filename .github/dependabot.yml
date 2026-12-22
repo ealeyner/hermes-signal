@@ -1,0 +1,23 @@
+version: 2
+updates:
+  # Keep GitHub Actions workflows (SHA-pinned actions) up to date.
+  # Checksum-pinned binary releases (signal-cli + libsignal, lightpanda, gogcli)
+  # and docker/inference are updated by .github/workflows/bump-deps.yml;
+  # sbx/shell, DHI base digests, and NousResearch/hermes-agent are resolved daily
+  # by .github/workflows/publish.yml.
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: weekly
+      day: monday
+      time: "04:00"
+      timezone: UTC
+    groups:
+      github-actions:
+        patterns:
+          - "*"
+    commit-message:
+      prefix: "ci(deps):"
+    labels:
+      - dependencies
+      - github-actions
