@@ -2,15 +2,11 @@
 
 ## Automated CI verification
 
-Every push and daily scheduled build in [`.github/workflows/publish.yml`](.github/workflows/publish.yml) runs on both `linux/amd64` (`ubuntu-24.04`) and `linux/arm64` (`ubuntu-24.04-arm`):
-
-1. Builds all four images from digest-pinned bases (`sbx/shell`, `dhi.io/python:3.14-debian13-dev`, `dhi.io/eclipse-temurin:25-jdk-dev`, `dhi.io/debian-base:trixie-dev`).
-2. Runs [`scripts/smoke.sh`](scripts/smoke.sh) against all four images before pushing:
-   - **signal:** Java 25, `libsignal` native library loads on both architectures, `signal-cli link` connects to Signal and emits a `sgnl://linkdevice` URI, entrypoint parks when unlinked, `signal-proxy` Python syntax valid.
-   - **workload:** thin admin plane (~1.2 MB over `sbx/shell`, no `/opt/hermes-seed`), `hermes-bootstrap` prepares `~/.hermes` sub-second, `/opt/hermes-agent/app/.venv/bin/python` imports `yaml` for `docker/inference`, all admin scripts pass `bash -n`, `hermes-autoupdate --next` computes the `00:30 PT` window.
-   - **hermes:** DHI Python 3.14, `hermes-gateway` supervised under `supervisord`, telemetry answered off, `--external-supervisor` / `--oneshot` / `acp` flags present, uid `1000` with no root/`sudo`/`docker`.
-   - **browser:** native Debian 13 `/usr/bin/chromium`, `cdp-forward` valid Python, headless launch with Chromium's own sandbox under `base/etc/seccomp-chromium.json`.
-3. Publishes multi-arch manifests, builds `hermes-signal-workload` and `hermes-signal`, and validates both with `kit-tck validate`.
+1. **Fast per-PR & push CI ([`.github/workflows/ci.yml`](.github/workflows/ci.yml)):** runs [`scripts/test-unit.sh`](scripts/test-unit.sh) (syntax checks, admin-plane `eval`/`python3 -I` regression guards, live `signal-proxy` Note-to-Self & local-file attachment exfil tests, live `cli-bridge-server.py` + `hs-cli-shim` auth & policy tests, `sidecar_load` validation, `check_tar_safe` symlink/traversal tests, `env_set` symlink guard) plus `shellcheck`.
+2. **Multi-arch build, smoke & promotion ([`.github/workflows/publish.yml`](.github/workflows/publish.yml)):** runs daily at `05:23 UTC` and on pushes touching `base/`, `kit/`, `kit-set/`, `scripts/smoke.sh`, or `publish.yml` across both `linux/amd64` (`ubuntu-24.04`) and `linux/arm64` (`ubuntu-24.04-arm`):
+   - Builds all five images from digest-pinned bases (`sbx/shell`, `dhi.io/python:3.14-debian13-dev`, `dhi.io/eclipse-temurin:25-jdk-dev`, `dhi.io/debian-base:trixie-dev`): `workload`, `hermes` (pinned to exact resolved commit SHA), `signal`, `browser` (`chromium-headless-shell`), and `lightpanda`.
+   - Runs [`scripts/smoke.sh`](scripts/smoke.sh) against all five images before pushing (including live `signal-proxy` enforcement tests, non-`BACKOFF` gateway supervision, `chromium-headless-shell` + `certutil`, and live `lightpanda` CDP `/json/version`).
+   - Stages candidate multi-arch manifests, builds candidate `hermes-signal-workload` and `hermes-signal` (pinned to immutable workload digest), validates both with `kit-tck validate`, and **only then** promotes `:latest`, date, version, and `fp-*` tags.
 
 ## Live cloud verification (2026-12-21, v3.0.0)
 

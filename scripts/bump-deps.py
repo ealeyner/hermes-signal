@@ -11,6 +11,8 @@ OCI tag lookups:
   - examples/sidecars/gog/Dockerfile: openclaw/gogcli (amd64 + arm64)
   - kit-set/hermes-signal-with-inference.yaml: docker.io/docker/inference semver tag
 
+Exits non-zero if any upstream check fails (never masks partial failure as up-to-date).
+
 Usage:
   scripts/bump-deps.py [--dry-run] [--summary FILE]
 """
@@ -25,22 +27,56 @@ import sys
 import tarfile
 import tempfile
 import urllib.error
+import urllib.parse
 import urllib.request
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 
 
-def _http_get(url: str, *, accept: str | None = None) -> bytes:
+def _semver_tuple(v: str) -> tuple[int, ...] | None:
+    parts = v.lstrip("v").split(".")
+    if not parts or not all(p.isdigit() for p in parts):
+        return None
+    return tuple(int(p) for p in parts)
+
+
+def _is_newer(candidate: str, current: str) -> bool:
+    c_t, cur_t = _semver_tuple(candidate), _semver_tuple(current)
+    if c_t is not None and cur_t is not None:
+        return c_t > cur_t
+    return candidate != current
+
+
+def _http_open(url: str, *, accept: str | None = None, timeout: int = 60):
     headers = {"User-Agent": "hermes-signal-bump-deps/1.0"}
     if accept:
         headers["Accept"] = accept
     tok = os.environ.get("GH_TOKEN") or os.environ.get("GITHUB_TOKEN")
-    if tok and ("api.github.com" in url or "github.com" in url):
+    host = (urllib.parse.urlparse(url).hostname or "").lower()
+    if tok and host == "api.github.com":
         headers["Authorization"] = f"Bearer {tok}"
     req = urllib.request.Request(url, headers=headers)
-    with urllib.request.urlopen(req, timeout=60) as resp:
+    return urllib.request.urlopen(req, timeout=timeout)
+
+
+def _http_get(url: str, *, accept: str | None = None) -> bytes:
+    with _http_open(url, accept=accept) as resp:
         return resp.read()
+
+
+def _download_and_hash(url: str, dest: Path | None = None) -> str:
+    h = hashlib.sha256()
+    with _http_open(url, timeout=180) as resp:
+        if dest is not None:
+            with open(dest, "wb") as out:
+                while chunk := resp.read(1024 * 1024):
+                    h.update(chunk)
+                    out.write(chunk)
+        else:
+            while chunk := resp.read(1024 * 1024):
+                h.update(chunk)
+    return h.hexdigest()
 
 
 def _gh_latest_release(repo: str) -> dict:
@@ -51,16 +87,6 @@ def _gh_latest_release(repo: str) -> dict:
     return json.loads(raw.decode("utf-8"))
 
 
-def _sha256_url(url: str) -> str:
-    h = hashlib.sha256()
-    headers = {"User-Agent": "hermes-signal-bump-deps/1.0"}
-    req = urllib.request.Request(url, headers=headers)
-    with urllib.request.urlopen(req, timeout=180) as resp:
-        while chunk := resp.read(1024 * 1024):
-            h.update(chunk)
-    return h.hexdigest()
-
-
 def _asset_sha256(assets: list[dict], name: str) -> str | None:
     for a in assets:
         if a.get("name") == name:
@@ -69,7 +95,7 @@ def _asset_sha256(assets: list[dict], name: str) -> str | None:
                 return dig[7:]
             url = a.get("browser_download_url")
             if url:
-                return _sha256_url(url)
+                return _download_and_hash(url)
     return None
 
 
@@ -93,7 +119,7 @@ def bump_signal(dry_run: bool) -> str | None:
 
     rel = _gh_latest_release("AsamK/signal-cli")
     new_sig = rel["tag_name"].lstrip("v")
-    if new_sig == cur_sig:
+    if not _is_newer(new_sig, cur_sig):
         return None
 
     asset_name = f"signal-cli-{new_sig}.tar.gz"
@@ -104,9 +130,7 @@ def bump_signal(dry_run: bool) -> str | None:
 
     with tempfile.TemporaryDirectory() as td:
         tgz = Path(td) / asset_name
-        data = _http_get(asset["browser_download_url"])
-        tgz.write_bytes(data)
-        sig_sha = hashlib.sha256(data).hexdigest()
+        sig_sha = _download_and_hash(asset["browser_download_url"], tgz)
 
         lib_ver = ""
         with tarfile.open(tgz, "r:gz") as tf:
@@ -116,8 +140,7 @@ def bump_signal(dry_run: bool) -> str | None:
                     lib_ver = m.group(1)
                     break
         if not lib_ver:
-            print(f"signal-cli {new_sig}: could not find libsignal-client-*.jar; skipping", file=sys.stderr)
-            return None
+            raise RuntimeError(f"signal-cli {new_sig}: could not find libsignal-client-*.jar")
 
     if lib_ver == cur_lib:
         lib_sha = _get_arg(text, "LIBSIGNAL_ARM64_SHA256")
@@ -127,13 +150,15 @@ def bump_signal(dry_run: bool) -> str | None:
             f"libsignal_v{lib_ver}/libsignal_jni.so-v{lib_ver}-aarch64-unknown-linux-gnu.tar.gz"
         )
         try:
-            lib_sha = _sha256_url(lib_url)
+            lib_sha = _download_and_hash(lib_url)
         except urllib.error.HTTPError as exc:
-            print(
-                f"signal-cli {new_sig} needs libsignal {lib_ver}, but arm64 build is not published yet ({exc.code}); skipping",
-                file=sys.stderr,
-            )
-            return None
+            if exc.code == 404:
+                print(
+                    f"signal-cli {new_sig} needs libsignal {lib_ver}, arm64 build not published yet (404); skipping",
+                    file=sys.stderr,
+                )
+                return None
+            raise
 
     updated = _set_arg(text, "SIGNAL_CLI_VERSION", new_sig)
     updated = _set_arg(updated, "SIGNAL_CLI_SHA256", sig_sha)
@@ -152,7 +177,7 @@ def bump_lightpanda(dry_run: bool) -> str | None:
 
     rel = _gh_latest_release("lightpanda-io/browser")
     new = rel["tag_name"].lstrip("v")
-    if new == cur:
+    if not _is_newer(new, cur):
         return None
 
     assets = rel.get("assets", [])
@@ -177,7 +202,7 @@ def bump_gog(dry_run: bool) -> str | None:
 
     rel = _gh_latest_release("openclaw/gogcli")
     new = rel["tag_name"].lstrip("v")
-    if new == cur:
+    if not _is_newer(new, cur):
         return None
 
     assets = rel.get("assets", [])
@@ -202,20 +227,25 @@ def bump_docker_inference(dry_run: bool) -> str | None:
     if not m:
         return None
     cur = m.group(1)
+    cur_tuple = tuple(int(x) for x in cur.split("."))
 
-    raw = _http_get("https://hub.docker.com/v2/repositories/docker/inference/tags?page_size=100")
-    data = json.loads(raw.decode("utf-8"))
     versions = []
-    for item in data.get("results", []):
-        name = item.get("name", "")
-        sm = re.fullmatch(r"([0-9]+)\.([0-9]+)\.([0-9]+)", name)
-        if sm:
-            versions.append((tuple(int(x) for x in sm.groups()), name))
+    next_url: str | None = "https://hub.docker.com/v2/repositories/docker/inference/tags?page_size=100"
+    for _ in range(20):
+        if not next_url:
+            break
+        data = json.loads(_http_get(next_url).decode("utf-8"))
+        for item in data.get("results", []):
+            name = item.get("name", "")
+            sm = re.fullmatch(r"([0-9]+)\.([0-9]+)\.([0-9]+)", name)
+            if sm:
+                versions.append((tuple(int(x) for x in sm.groups()), name))
+        next_url = data.get("next")
     if not versions:
-        return None
+        raise RuntimeError("no semver tags found for docker/inference")
     versions.sort()
-    latest = versions[-1][1]
-    if latest == cur:
+    latest_tuple, latest = versions[-1]
+    if latest_tuple <= cur_tuple:
         return None
 
     updated = text.replace(f"docker.io/docker/inference:{cur}", f"docker.io/docker/inference:{latest}", 1)
@@ -231,24 +261,31 @@ def main() -> int:
     args = ap.parse_args()
 
     changes: list[str] = []
+    errors: list[str] = []
     for fn in (bump_signal, bump_lightpanda, bump_gog, bump_docker_inference):
         try:
             note = fn(args.dry_run)
             if note:
                 changes.append(note)
         except Exception as exc:
-            print(f"warning: {fn.__name__} failed: {exc}", file=sys.stderr)
+            msg = f"{fn.__name__}: {exc}"
+            print(f"error: {msg}", file=sys.stderr)
+            errors.append(msg)
 
     if changes:
         body = "\n".join(changes) + "\n"
         print(body, end="")
         if args.summary:
             Path(args.summary).write_text(body)
-    else:
+    elif not errors:
         print("All pinned dependencies are up to date.")
         if args.summary:
             Path(args.summary).write_text("")
-    return 0
+    else:
+        if args.summary:
+            Path(args.summary).write_text("")
+
+    return 1 if errors else 0
 
 
 if __name__ == "__main__":

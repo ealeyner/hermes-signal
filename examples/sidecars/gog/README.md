@@ -62,7 +62,21 @@ See `kit/gog-mixin.yaml` and `kit/Dockerfile` — they declare the Google Worksp
 
 ## 3. Authenticate `gog` once from the admin shell
 
-Never authenticate from inside `hs-hermes`. Run `gog auth` directly inside `hs-gog` from the sandbox admin shell (note: `entrypoint.sh` auto-generates `/data/.keyring-password` on first start):
+First create a Google Cloud OAuth Desktop client (or reuse an existing one):
+
+1. In Google Cloud Console, enable the APIs you want (e.g. **Gmail API**, **Google Calendar API**, **Google Drive API**).
+2. Under **APIs & Services → Credentials**, create an **OAuth client ID** of type **Desktop app** and download the JSON as `credentials.json`.
+3. Copy `credentials.json` onto the sandbox and into the sidecar's private data directory (never into `~/workspace` or `~/.hermes`):
+
+```bash
+sbx --cloud cp ./credentials.json hermes-signal:/tmp/gog-credentials.json
+sbx --cloud exec hermes-signal sh -c '
+  sudo install -o 1002 -g 1002 -m 0600 /tmp/gog-credentials.json /var/lib/hermes-signal/sidecars/gog/credentials.json
+  rm -f /tmp/gog-credentials.json
+'
+```
+
+Now authenticate inside `hs-gog` from the sandbox admin shell (`entrypoint.sh` auto-generates `/data/.keyring-password` on first start):
 
 ```bash
 sbx --cloud exec -it hermes-signal hermes-signal sidecar exec gog \
@@ -77,7 +91,7 @@ Verify from inside `hs-hermes`:
 ```bash
 sbx --cloud exec hermes-signal hermes-signal doctor
 sbx --cloud exec hermes-signal docker exec hs-hermes gog gmail search "in:inbox" --max 3
-sbx --cloud exec hermes-signal docker exec hs-hermes gog auth list   # blocked (HTTP 403)
+sbx --cloud exec hermes-signal docker exec hs-hermes gog auth list   # blocked (HTTP 403, exit 126)
 ```
 
 ---

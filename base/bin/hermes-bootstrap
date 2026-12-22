@@ -1,10 +1,10 @@
 #!/bin/bash
 # Prepare $HERMES_HOME on sandbox creation and restore compact user state from
-# a persisted cloud volume (/var/lib/hermes-signal/hermes-state.tar.gz) if
-# present. Idempotent and sub-second: Hermes itself lives in the DHI-based
-# hs-hermes container image (/opt/hermes-agent), so nothing heavy is copied
-# during sandbox creation.
+# a persisted cloud volume (/var/lib/hermes-signal/hermes-state.tar.gz and
+# hermes-workspace.tar.gz) if present. Idempotent and sub-second: Hermes itself
+# lives in the DHI-based hs-hermes container image (/opt/hermes-agent).
 set -euo pipefail
+cd /
 . /opt/hermes-signal/bin/hermes-signal-lib
 
 export HOME="${HOME:-/home/agent}"
@@ -30,17 +30,14 @@ printf '=== hermes-bootstrap %s\n' "$(date -u +%FT%TZ)" >>"$log"
 # state.db already exists, e.g. on a retained local volume).
 if [ "$HS_ROLE" = sandbox ] && [ -r "$HS_PERSIST_STATE" ] \
    && [ ! -f "$HERMES_HOME/state.db" ] && [ ! -f "$HERMES_HOME/.env" ]; then
-  entries=""
-  if ! entries="$(tar -tzf "$HS_PERSIST_STATE" 2>/dev/null)"; then
-    echo "warning: ignoring unreadable persisted state $HS_PERSIST_STATE" >&2
-  elif grep -qE '(^/|(^|/)\.\.(/|$))' <<<"$entries"; then
-    echo "warning: ignoring persisted state with unsafe paths: $HS_PERSIST_STATE" >&2
+  if ! check_tar_safe "$HS_PERSIST_STATE" 268435456 2>>"$log"; then
+    echo "warning: ignoring unsafe or unreadable persisted state $HS_PERSIST_STATE (see $log)" >&2
   else
     echo "Restoring persisted Hermes state from $HS_PERSIST_STATE ..."
     rm -f "$HERMES_HOME"/state.db-wal "$HERMES_HOME"/state.db-shm \
           "$HERMES_HOME"/kanban.db-wal "$HERMES_HOME"/kanban.db-shm \
           "$HERMES_HOME"/projects.db-wal "$HERMES_HOME"/projects.db-shm
-    if tar -xzf "$HS_PERSIST_STATE" -C "$HERMES_HOME" --no-same-owner >>"$log" 2>&1; then
+    if tar -xzf "$HS_PERSIST_STATE" -C "$HERMES_HOME" --no-same-owner --no-same-permissions >>"$log" 2>&1; then
       echo "Restored persisted Hermes state."
     else
       echo "warning: failed to restore $HS_PERSIST_STATE (see $log)" >&2
@@ -51,14 +48,11 @@ fi
 # Restore persisted compact workspace files on a fresh sandbox when empty.
 if [ "$HS_ROLE" = sandbox ] && [ -r "$HS_PERSIST_WORKSPACE" ] \
    && [ -z "$(ls -A "$WORKSPACE" 2>/dev/null)" ]; then
-  entries=""
-  if ! entries="$(tar -tzf "$HS_PERSIST_WORKSPACE" 2>/dev/null)"; then
-    echo "warning: ignoring unreadable persisted workspace $HS_PERSIST_WORKSPACE" >&2
-  elif grep -qE '(^/|(^|/)\.\.(/|$))' <<<"$entries"; then
-    echo "warning: ignoring persisted workspace with unsafe paths: $HS_PERSIST_WORKSPACE" >&2
+  if ! check_tar_safe "$HS_PERSIST_WORKSPACE" 134217728 2>>"$log"; then
+    echo "warning: ignoring unsafe or unreadable persisted workspace $HS_PERSIST_WORKSPACE (see $log)" >&2
   else
     echo "Restoring persisted workspace from $HS_PERSIST_WORKSPACE ..."
-    if tar -xzf "$HS_PERSIST_WORKSPACE" -C "$WORKSPACE" --no-same-owner >>"$log" 2>&1; then
+    if tar -xzf "$HS_PERSIST_WORKSPACE" -C "$WORKSPACE" --no-same-owner --no-same-permissions >>"$log" 2>&1; then
       echo "Restored persisted workspace."
     else
       echo "warning: failed to restore $HS_PERSIST_WORKSPACE (see $log)" >&2

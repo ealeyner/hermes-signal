@@ -17,9 +17,11 @@
 
 Names must match `^[a-z][a-z0-9-]{0,31}$` and cannot collide with built-in names (`hermes`, `signal`, `browser`, `lightpanda`, `all`).
 
-## `.conf` format
+## Security & `.conf` format
 
-Strict `KEY=VALUE` lines (parsed without `eval` or `source`):
+Configs under `/var/lib/hermes-signal/sidecars.d/` are stored `0640 root:agent` (writable only by root, never mounted into `hs-hermes` or any other container). Every sidecar receives `HS_ALLOWED_CLIENT_IP=172.30.0.10` (`hs-hermes` only) and, when `CLI_SHIM` is configured, a per-sandbox random `HS_BRIDGE_TOKEN` bearer secret shared only with `hs-hermes`.
+
+Strict `KEY=VALUE` lines (parsed without `eval` or `source`; unknown keys and shim env-key collisions are rejected; inline `#` comments preceded by whitespace are stripped):
 
 ```ini
 # Required

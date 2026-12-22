@@ -3,31 +3,43 @@
 
 Runs inside an isolated sidecar container on hs-net (unreachable from the
 internet, never shares credentials with hs-hermes). Executes ONE pinned binary
-(CLI_BIN) with shell=False and optional subcommand allow/deny policies so a
-prompt-injected agent can invoke the CLI normally via hs-cli-shim without ever
-being able to read tokens or invoke credential-export subcommands.
+(CLI_BIN) with shell=False, bounded concurrency, bounded streaming output,
+process-group timeout cleanup, caller IP & bearer-token checks, and optional
+subcommand allow/deny policies.
 
 Environment variables:
   CLI_BIN               Absolute path to the wrapped CLI binary (required)
   CLI_PORT              HTTP listen port (default: 8080)
-  CLI_DENY_SUBCOMMANDS  Comma-separated first-arg subcommands to block (e.g. "auth,logout")
+  CLI_DENY_SUBCOMMANDS  Comma-separated subcommands to block (e.g. "auth,logout")
   CLI_ALLOW_SUBCOMMANDS Optional comma-separated allowlist of first-arg subcommands
   CLI_TIMEOUT_SECS      Max seconds per invocation (default: 120)
   CLI_MAX_OUTPUT_BYTES  Max bytes captured for stdout/stderr each (default: 4194304)
+  CLI_MAX_CONCURRENT    Max concurrent subprocesses (default: 4)
+  HS_ALLOWED_CLIENT_IP  Optional caller IP restriction (e.g. 172.30.0.10 = hs-hermes)
+  HS_BRIDGE_TOKEN       Optional bearer token required on POST /exec
 """
 import base64
+import hmac
 import json
 import os
+import signal
+import socket
 import subprocess
 import sys
+import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 CLI_BIN = os.environ.get("CLI_BIN", "").strip()
 PORT = int(os.environ.get("CLI_PORT", "8080"))
 TIMEOUT = max(1, int(os.environ.get("CLI_TIMEOUT_SECS", "120")))
 MAX_OUT = max(4096, int(os.environ.get("CLI_MAX_OUTPUT_BYTES", str(4 * 1024 * 1024))))
+MAX_CONCURRENT = max(1, int(os.environ.get("CLI_MAX_CONCURRENT", "4")))
 DENY = {s.strip().lower() for s in os.environ.get("CLI_DENY_SUBCOMMANDS", "").split(",") if s.strip()}
 ALLOW = {s.strip().lower() for s in os.environ.get("CLI_ALLOW_SUBCOMMANDS", "").split(",") if s.strip()}
+ALLOWED_CLIENT_IP = os.environ.get("HS_ALLOWED_CLIENT_IP", "").strip()
+BRIDGE_TOKEN = os.environ.get("HS_BRIDGE_TOKEN", "").strip()
+
+_exec_sem = threading.BoundedSemaphore(MAX_CONCURRENT)
 
 
 def _leading_positionals(argv: list[str], limit: int = 2) -> list[str]:
@@ -47,16 +59,128 @@ def _check_policy(argv: list[str]) -> str | None:
     sub = pos[0] if pos else ""
     for blocked in DENY:
         if blocked in pos:
-            return f"subcommand '{blocked}' is disabled over the agent bridge (run it from the sandbox admin shell via `hermes-signal sidecar exec`)"
-    if ALLOW and sub and sub not in ALLOW:
-        return f"subcommand '{sub}' is not in CLI_ALLOW_SUBCOMMANDS"
+            return (
+                f"subcommand '{blocked}' is disabled over the agent bridge "
+                "(run it from the sandbox admin shell via `hermes-signal sidecar exec`)"
+            )
+    if ALLOW and (not sub or sub not in ALLOW):
+        return f"subcommand '{sub or '<none>'}' is not in CLI_ALLOW_SUBCOMMANDS"
     return None
+
+
+def _drain_bounded(stream, limit: int) -> tuple[bytes, bool]:
+    """Read a pipe incrementally up to `limit` bytes without buffering unbounded output."""
+    buf = bytearray()
+    truncated = False
+    try:
+        while True:
+            chunk = stream.read(65536)
+            if not chunk:
+                break
+            if len(buf) < limit:
+                take = limit - len(buf)
+                buf.extend(chunk[:take])
+                if len(chunk) > take:
+                    truncated = True
+            else:
+                truncated = True
+    finally:
+        try:
+            stream.close()
+        except Exception:
+            pass
+    return bytes(buf), truncated
+
+
+def _run_bounded(argv: list[str], stdin_bytes: bytes) -> tuple[int, bytes, bytes]:
+    proc = subprocess.Popen(
+        [CLI_BIN, *argv],
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        shell=False,
+        start_new_session=True,
+    )
+    out_box: list[tuple[bytes, bool]] = [(b"", False)]
+    err_box: list[tuple[bytes, bool]] = [(b"", False)]
+
+    def _read_out():
+        out_box[0] = _drain_bounded(proc.stdout, MAX_OUT)
+
+    def _read_err():
+        err_box[0] = _drain_bounded(proc.stderr, MAX_OUT)
+
+    def _write_in():
+        try:
+            if stdin_bytes and proc.stdin is not None:
+                proc.stdin.write(stdin_bytes)
+        except OSError:
+            pass
+        finally:
+            if proc.stdin is not None:
+                try:
+                    proc.stdin.close()
+                except OSError:
+                    pass
+
+    t_in = threading.Thread(target=_write_in, daemon=True)
+    t_out = threading.Thread(target=_read_out, daemon=True)
+    t_err = threading.Thread(target=_read_err, daemon=True)
+    t_in.start()
+    t_out.start()
+    t_err.start()
+
+    try:
+        rc = proc.wait(timeout=TIMEOUT)
+    except subprocess.TimeoutExpired:
+        try:
+            os.killpg(proc.pid, signal.SIGTERM)
+        except ProcessLookupError:
+            pass
+        try:
+            proc.wait(timeout=3)
+        except subprocess.TimeoutExpired:
+            pass
+        try:
+            os.killpg(proc.pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+        try:
+            proc.wait(timeout=2)
+        except subprocess.TimeoutExpired:
+            pass
+        t_out.join(timeout=2)
+        t_err.join(timeout=2)
+        raise
+
+    # Ensure any stray descendants holding stdout/stderr pipes are cleaned up.
+    t_in.join(timeout=2)
+    t_out.join(timeout=5)
+    t_err.join(timeout=5)
+    if t_out.is_alive() or t_err.is_alive():
+        try:
+            os.killpg(proc.pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+        t_out.join(timeout=2)
+        t_err.join(timeout=2)
+
+    stdout, out_trunc = out_box[0]
+    stderr, err_trunc = err_box[0]
+    if out_trunc:
+        stderr += f"\n[cli-bridge: stdout truncated at {MAX_OUT} bytes]\n".encode()
+    if err_trunc:
+        stderr += f"\n[cli-bridge: stderr truncated at {MAX_OUT} bytes]\n".encode()
+    return rc, stdout, stderr
 
 
 class Handler(BaseHTTPRequestHandler):
     def log_message(self, fmt: str, *args) -> None:
-        # Log method/status only — never log argv/arguments that may hold user data.
-        sys.stderr.write(f"cli-bridge: {self.command} {self.path} -> {args[1] if len(args) > 1 else ''}\n")
+        # Log method, normalized route, and status only — never query strings or user data.
+        route = self.path.split("?", 1)[0]
+        if route not in ("/healthz", "/exec"):
+            route = "/<other>"
+        sys.stderr.write(f"cli-bridge: {self.command} {route} -> {args[1] if len(args) > 1 else ''}\n")
 
     def _send_json(self, code: int, obj: dict) -> None:
         raw = json.dumps(obj).encode("utf-8")
@@ -66,51 +190,76 @@ class Handler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(raw)
 
+    def _check_caller(self, *, require_token: bool) -> bool:
+        if ALLOWED_CLIENT_IP and self.client_address[0] not in (ALLOWED_CLIENT_IP, "127.0.0.1"):
+            self._send_json(403, {"error": "forbidden caller"})
+            return False
+        if require_token and BRIDGE_TOKEN:
+            auth = (self.headers.get("Authorization") or "").encode("utf-8", errors="ignore")
+            expected = f"Bearer {BRIDGE_TOKEN}".encode("utf-8")
+            if not hmac.compare_digest(auth, expected):
+                self._send_json(401, {"error": "unauthorized"})
+                return False
+        return True
+
     def do_GET(self) -> None:
-        if self.path == "/healthz":
+        self.connection.settimeout(15)
+        if not self._check_caller(require_token=False):
+            return
+        if self.path.split("?", 1)[0] == "/healthz":
             self._send_json(200, {"ok": True, "bin": os.path.basename(CLI_BIN)})
             return
         self._send_json(404, {"error": "not found"})
 
     def do_POST(self) -> None:
-        if self.path != "/exec":
+        self.connection.settimeout(30)
+        if not self._check_caller(require_token=True):
+            return
+        if self.path.split("?", 1)[0] != "/exec":
             self._send_json(404, {"error": "not found"})
             return
-        try:
-            length = int(self.headers.get("Content-Length", "0"))
-            if length < 0 or length > 16 * 1024 * 1024:
-                self._send_json(413, {"error": "request too large"})
-                return
-            req = json.loads(self.rfile.read(length).decode("utf-8"))
-            argv = req.get("argv")
-            if not isinstance(argv, list) or not all(isinstance(a, str) for a in argv):
-                self._send_json(400, {"error": "argv must be a list of strings"})
-                return
-            stdin_b64 = req.get("stdin_b64") or ""
-            stdin_bytes = base64.b64decode(stdin_b64) if stdin_b64 else b""
-        except Exception as exc:
-            self._send_json(400, {"error": f"bad request: {exc}"})
+        cl_raw = self.headers.get("Content-Length")
+        if cl_raw is None:
+            self._send_json(411, {"error": "Content-Length required"})
             return
-
-        denied = _check_policy(argv)
-        if denied:
-            self._send_json(403, {"error": denied})
-            return
-
         try:
-            proc = subprocess.run(
-                [CLI_BIN, *argv],
-                input=stdin_bytes,
-                capture_output=True,
-                timeout=TIMEOUT,
-                shell=False,
-            )
-            stdout = proc.stdout[:MAX_OUT]
-            stderr = proc.stderr[:MAX_OUT]
-            if len(proc.stdout) > MAX_OUT:
-                stderr += f"\n[cli-bridge: stdout truncated at {MAX_OUT} bytes]\n".encode()
+            length = int(cl_raw)
+        except ValueError:
+            self._send_json(400, {"error": "invalid Content-Length"})
+            return
+        if length < 0 or length > 16 * 1024 * 1024:
+            self._send_json(413, {"error": "request too large"})
+            return
+        # Acquire concurrency slot BEFORE reading/decoding up to 16 MiB.
+        if not _exec_sem.acquire(blocking=False):
+            self._send_json(503, {"error": "bridge busy (too many concurrent invocations)"})
+            return
+        try:
+            try:
+                raw_body = self.rfile.read(length)
+                if len(raw_body) != length:
+                    self._send_json(400, {"error": "truncated request body"})
+                    return
+                req = json.loads(raw_body.decode("utf-8"))
+                argv = req.get("argv")
+                if not isinstance(argv, list) or len(argv) > 512 or not all(isinstance(a, str) for a in argv):
+                    self._send_json(400, {"error": "argv must be a list of <= 512 strings"})
+                    return
+                stdin_b64 = req.get("stdin_b64") or ""
+                stdin_bytes = base64.b64decode(stdin_b64, validate=True) if stdin_b64 else b""
+            except Exception as exc:
+                self._send_json(400, {"error": f"bad request: {exc}"})
+                return
+
+            denied = _check_policy(argv)
+            if denied:
+                self._send_json(403, {"error": denied})
+                return
+
+            self.connection.settimeout(TIMEOUT + 15)
+            rc, stdout, stderr = _run_bounded(argv, stdin_bytes)
             self._send_json(200, {
-                "exit_code": proc.returncode,
+                "exit_code": rc,
                 "stdout_b64": base64.b64encode(stdout).decode("ascii"),
                 "stderr_b64": base64.b64encode(stderr).decode("ascii"),
             })
@@ -118,13 +267,27 @@ class Handler(BaseHTTPRequestHandler):
             self._send_json(504, {"error": f"command timed out after {TIMEOUT}s"})
         except Exception as exc:
             self._send_json(500, {"error": str(exc)})
+        finally:
+            _exec_sem.release()
+
+
+class ReusableHTTPServer(ThreadingHTTPServer):
+    allow_reuse_address = True
+    daemon_threads = True
+
+    def server_bind(self):
+        self.socket.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        self.socket.bind(self.server_address)
+        host, port = self.server_address[:2]
+        self.server_name = str(host)
+        self.server_port = int(port)
 
 
 def main() -> None:
     if not CLI_BIN or not os.access(CLI_BIN, os.X_OK):
         sys.stderr.write(f"cli-bridge: CLI_BIN is missing or not executable: {CLI_BIN!r}\n")
         raise SystemExit(1)
-    srv = ThreadingHTTPServer(("0.0.0.0", PORT), Handler)
+    srv = ReusableHTTPServer(("0.0.0.0", PORT), Handler)
     sys.stderr.write(f"cli-bridge: serving {CLI_BIN} on :{PORT}\n")
     try:
         srv.serve_forever()

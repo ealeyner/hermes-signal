@@ -1,24 +1,44 @@
 #!/bin/bash
 # PID 1 child of the signal container: keeps signal-cli's HTTP daemon on
-# loopback (127.0.0.1:8081) behind signal-proxy on 0.0.0.0:8080.
+# loopback (127.0.0.1:8081) behind signal-proxy on 0.0.0.0:8080, supervising
+# both processes so a crashed proxy is restarted automatically.
 # Runs as uid 1001; /data/signal-cli (the only writable data) is its own mount.
 set -uo pipefail
 export HS_SIGNAL_DATA="${HS_SIGNAL_DATA:-/data/signal-cli}"
 export HS_SIGNAL_MODE="${HS_SIGNAL_MODE:-note-to-self}"
-child=
-proxy=
-trap '[ -n "$child" ] && kill -TERM "$child" 2>/dev/null; [ -n "$proxy" ] && kill -TERM "$proxy" 2>/dev/null; wait "$child" "$proxy" 2>/dev/null; exit 0' TERM INT
+child=""
+proxy=""
+stopping=0
 
-python3 -I /opt/hermes-signal/bin/signal-proxy 0.0.0.0 8080 127.0.0.1 8081 &
-proxy=$!
+cleanup() {
+  stopping=1
+  [ -n "$child" ] && kill -TERM "$child" 2>/dev/null || true
+  [ -n "$proxy" ] && kill -TERM "$proxy" 2>/dev/null || true
+  wait "$child" "$proxy" 2>/dev/null || true
+  exit 0
+}
+trap cleanup TERM INT
 
-while :; do
+start_proxy() {
+  python3 -I /opt/hermes-signal/bin/signal-proxy 0.0.0.0 8080 127.0.0.1 8081 &
+  proxy=$!
+}
+
+start_proxy
+
+while [ "$stopping" = 0 ]; do
+  if [ -z "$proxy" ] || ! kill -0 "$proxy" 2>/dev/null; then
+    echo "signal: signal-proxy exited; restarting" >&2
+    start_proxy
+  fi
+
   acct="$(/opt/hermes-signal/bin/signal-container-account)"
   if [ -z "$acct" ]; then
     echo "signal: no account linked yet. From the sandbox admin shell run: hermes-signal link +15551234567"
     sleep 10 & wait $!
     continue
   fi
+
   echo "signal: starting daemon (mode=$HS_SIGNAL_MODE) on 127.0.0.1:8081 behind signal-proxy :8080"
   /opt/hermes-signal/bin/signal-cli-run --scrub-log -a "$acct" daemon \
     --http 127.0.0.1:8081 \
@@ -28,8 +48,18 @@ while :; do
     --ignore-avatars \
     --ignore-stickers &
   child=$!
+
+  while [ "$stopping" = 0 ] && kill -0 "$child" 2>/dev/null; do
+    if [ -z "$proxy" ] || ! kill -0 "$proxy" 2>/dev/null; then
+      echo "signal: signal-proxy exited while daemon running; restarting" >&2
+      start_proxy
+    fi
+    sleep 2
+  done
+
   wait "$child"; rc=$?
-  child=
+  child=""
+  [ "$stopping" = 1 ] && break
   echo "signal: daemon exited ($rc); restarting in 5s"
   sleep 5
 done

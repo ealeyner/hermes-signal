@@ -3,8 +3,8 @@
 # Optional ultra-light browser container: Docker Hardened Images Debian 13 base
 # + Lightpanda headless browser (Zig + V8, ~17 MB idle RAM, speaks CDP).
 # Enabled via kit arg `browser=lightpanda`. Self-contained: mounts none of
-# Hermes's files, runs as uid 1000 with a read-only rootfs, telemetry off, and
-# all egress forced through the sandbox proxy.
+# Hermes's files, runs as uid 1000 with a read-only rootfs, telemetry off,
+# caller-IP gated via cdp-forward, and all egress forced through the proxy.
 ARG BASE=dhi.io/debian-base:trixie-dev
 FROM ${BASE}
 ARG TARGETARCH
@@ -14,7 +14,7 @@ ARG LIGHTPANDA_ARM64_SHA256=3e48324f29e8894e37794f32d6169b8f5a69bbbeda4744389f85
 USER root
 RUN set -eux; \
     apt-get update && apt-get install -y --no-install-recommends \
-      bash ca-certificates curl \
+      bash ca-certificates curl python3 \
  && rm -rf /var/lib/apt/lists/*; \
     mkdir -p /usr/local/bin; \
     case "${TARGETARCH}" in \
@@ -32,7 +32,7 @@ RUN set -eux; \
     install -d -o 1000 -g 1000 /home/agent; \
     chmod 1777 /tmp; \
     LIGHTPANDA_DISABLE_TELEMETRY=true /usr/local/bin/lightpanda version
-COPY --chmod=0755 bin/lightpanda-container-entry /opt/hermes-signal/bin/
+COPY --chmod=0755 bin/lightpanda-container-entry bin/cdp-forward /opt/hermes-signal/bin/
 ENV HERMES_SIGNAL_ROLE=browser-container \
     LIGHTPANDA_DISABLE_TELEMETRY=true
 USER 1000:1000

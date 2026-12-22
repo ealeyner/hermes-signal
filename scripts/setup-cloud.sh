@@ -63,7 +63,7 @@ detect_docker_user() {
   local cfg="${DOCKER_CONFIG:-$HOME/.docker}/config.json"
   local out u="" src=""
   if command -v python3 >/dev/null 2>&1; then
-    out="$(python3 - "$cfg" <<'PY' 2>/dev/null || true
+    out="$(python3 -I - "$cfg" <<'PY' 2>/dev/null || true
 import base64, json, os, shutil, subprocess, sys
 
 cfg_path = sys.argv[1]
@@ -302,6 +302,9 @@ if [ "$DRY_RUN" = 1 ]; then
   printf '  sbx'
   printf ' %q' "${run_args[@]}"
   echo
+elif sbx --cloud inspect "$SANDBOX_NAME" >/dev/null 2>&1; then
+  ok "sandbox '$SANDBOX_NAME' already exists; resuming verification"
+  note "To recreate from scratch: sbx --cloud exec $SANDBOX_NAME hermes-signal save && sbx --cloud stop $SANDBOX_NAME && sbx --cloud rm --force $SANDBOX_NAME"
 else
   t0=$SECONDS
   if ! sbx "${run_args[@]}" >/dev/null; then
@@ -342,18 +345,28 @@ if [ "$WAIT_READY" = 1 ]; then
   if [ "$DRY_RUN" = 1 ]; then
     echo "  sbx --cloud exec $SANDBOX_NAME /opt/hermes-signal/bin/hermes-signal doctor"
   else
-    doc_out="$(sbx --cloud exec "$SANDBOX_NAME" /opt/hermes-signal/bin/hermes-signal doctor 2>&1 || true)"
-    # Separate expected pre-link Signal items from real failures.
-    real_fails="$(printf '%s\n' "$doc_out" \
-      | grep -E '^[[:space:]]*FAIL[[:space:]]' \
-      | grep -vE 'an account is linked|allowlist configured|signal-cli API answers Hermes' || true)"
+    doc_rc=0
+    doc_out="$(sbx --cloud exec "$SANDBOX_NAME" /opt/hermes-signal/bin/hermes-signal doctor 2>&1)" || doc_rc=$?
+    if [ -z "$doc_out" ] || ! grep -q '^Containers$' <<<"$doc_out"; then
+      echo "  ! Doctor failed to run cleanly (exit $doc_rc):" >&2
+      [ -n "$doc_out" ] && printf '%s\n' "$doc_out" | tail -n 15 | sed 's/^/    /' >&2
+      die "health verification failed; inspect with: sbx --cloud exec $SANDBOX_NAME hermes-signal doctor"
+    fi
+    # Separate expected pre-link Signal/gateway items from real failures.
     if grep -q 'ok[[:space:]]*an account is linked' <<<"$doc_out"; then
       SIGNAL_LINKED=1
+    fi
+    if [ "$SIGNAL_LINKED" = 1 ]; then
+      real_fails="$(printf '%s\n' "$doc_out" | grep -E '^[[:space:]]*FAIL[[:space:]]' || true)"
+    else
+      real_fails="$(printf '%s\n' "$doc_out" \
+        | grep -E '^[[:space:]]*FAIL[[:space:]]' \
+        | grep -vE 'an account is linked|allowlist configured|signal-cli API answers Hermes|gateway RUNNING|gateway process has HTTPS_PROXY' || true)"
     fi
     if [ -n "$real_fails" ]; then
       echo "  ! Some doctor checks failed:" >&2
       printf '%s\n' "$real_fails" | sed 's/^/    /' >&2
-      note "Run full diagnostics: sbx --cloud exec $SANDBOX_NAME hermes-signal doctor"
+      die "sandbox failed health checks (run: sbx --cloud exec $SANDBOX_NAME hermes-signal doctor)"
     elif [ "$SIGNAL_LINKED" = 1 ]; then
       ok "all checks green (containers, lockdown, Hermes, and Signal linked)"
     else
@@ -410,7 +423,11 @@ fi
 echo
 echo "Ready!"
 if [ "$SIGNAL_LINKED" = 1 ]; then
-  echo "  • Open Signal and text Note to Self — Hermes is already linked."
+  if [ "$SIGNAL_MODE" = "all" ]; then
+    echo "  • Signal is linked (mode=all) — message the bot from an allowed number."
+  else
+    echo "  • Open Signal and text Note to Self — Hermes is already linked."
+  fi
 else
   echo "  • Link Signal:  sbx --cloud exec -it $SANDBOX_NAME hermes-signal link +15551234567"
 fi

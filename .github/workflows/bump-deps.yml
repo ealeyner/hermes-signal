@@ -2,9 +2,9 @@ name: bump-deps
 
 # Daily at 04:00 UTC (before the 05:23 UTC daily publish) + manual run:
 # checks checksum-pinned binary releases (signal-cli + libsignal, lightpanda,
-# gogcli) and the docker/inference mixin tag. Opens, approves, and squash-merges
-# a PR automatically so the 05:23 UTC publish.yml builds, smoke-tests on amd64
-# and arm64, validates with kit-tck, and publishes to Docker Hub.
+# gogcli) and the docker/inference mixin tag. Validates with scripts/test-unit.sh
+# before opening and squash-merging a PR so the 05:23 UTC publish.yml builds,
+# smoke-tests on amd64 + arm64, validates with kit-tck, and publishes.
 
 on:
   schedule:
@@ -27,9 +27,12 @@ jobs:
       - name: Check and bump pinned dependencies
         env:
           GH_TOKEN: ${{ github.token }}
-        run: python3 scripts/bump-deps.py --summary /tmp/bump-summary.md
+        run: python3 -I scripts/bump-deps.py --summary /tmp/bump-summary.md
 
-      - name: Open, approve, and merge pull request
+      - name: Run unit & contract tests on bumped tree
+        run: scripts/test-unit.sh
+
+      - name: Open and merge pull request
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
@@ -45,6 +48,7 @@ jobs:
           git checkout -B "$branch"
           git add base/Dockerfile.signal base/Dockerfile.lightpanda examples/sidecars/gog/Dockerfile kit-set/hermes-signal-with-inference.yaml
           git commit -m "chore(deps): bump pinned upstream versions"
+          head_sha="$(git rev-parse HEAD)"
           git push --force origin "$branch"
 
           body="$(cat <<EOF
@@ -52,7 +56,7 @@ jobs:
 
           $(cat /tmp/bump-summary.md)
 
-          The daily \`publish.yml\` run (05:23 UTC) builds, runs \`scripts/smoke.sh\` on \`amd64\` + \`arm64\`, validates with \`kit-tck\`, and publishes to Docker Hub.
+          \`scripts/test-unit.sh\` passed on \`${head_sha}\`. The daily \`publish.yml\` run (05:23 UTC) builds, runs \`scripts/smoke.sh\` on \`amd64\` + \`arm64\`, validates with \`kit-tck\`, and publishes to Docker Hub.
           EOF
           )"
 
@@ -65,4 +69,4 @@ jobs:
               --body "$body")"
             pr="${url##*/}"
           fi
-          gh pr merge "$pr" --squash --delete-branch
+          gh pr merge "$pr" --squash --delete-branch --match-head-commit "$head_sha"

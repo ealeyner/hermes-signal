@@ -40,7 +40,15 @@ SCHEDULE_NAME=""
 ROTATE_TIME="01:00"
 CRON_EXPR=""
 TIMEZONE="${HERMES_KIT_AUTOUPDATE_TZ:-America/Los_Angeles}"
-SCRIPT_REF="${ROTATE_SCRIPT_REF:-main}"
+# Pin rotator script to the current local git commit SHA when run from a checkout
+# so scheduled runs with your Docker PAT don't execute unreviewed floating main.
+if [ -n "${ROTATE_SCRIPT_REF:-}" ]; then
+  SCRIPT_REF="$ROTATE_SCRIPT_REF"
+elif git rev-parse --verify HEAD >/dev/null 2>&1; then
+  SCRIPT_REF="$(git rev-parse HEAD)"
+else
+  SCRIPT_REF="main"
+fi
 DRY_RUN=0
 OPTIONAL=0
 KIT_ARGS=()
@@ -57,7 +65,7 @@ detect_docker_user() {
   command -v python3 >/dev/null 2>&1 || return 0
   local cfg="${DOCKER_CONFIG:-$HOME/.docker}/config.json"
   local out u="" src=""
-  out="$(python3 - "$cfg" <<'PY' 2>/dev/null || true
+  out="$(python3 -I - "$cfg" <<'PY' 2>/dev/null || true
 import base64, json, os, shutil, subprocess, sys
 
 cfg_path = sys.argv[1]
@@ -266,9 +274,11 @@ ALLOWED_HOSTS=(
   objects.githubusercontent.com:443
   release-assets.githubusercontent.com:443
   api.sandboxes-cloud.docker.com:443
+  "*.sandboxes-cloud.docker.com:443"
   hub.docker.com:443
   api.docker.com:443
   login.docker.com:443
+  auth.docker.com:443
   auth.docker.io:443
   registry-1.docker.io:443
 )
@@ -300,7 +310,7 @@ fi
 existing_id=""
 if sbx --cloud schedule ls --json >/dev/null 2>&1; then
   existing_id="$(sbx --cloud schedule ls --json 2>/dev/null \
-    | python3 -c '
+    | python3 -I -c '
 import json, sys
 name = sys.argv[1]
 data = json.load(sys.stdin)
@@ -315,14 +325,31 @@ fi
 if [ -n "$existing_id" ]; then
   echo "Updating existing schedule '$SCHEDULE_NAME' ($existing_id) ..."
   sbx --cloud schedule update "$existing_id" shell "${common_args[@]}"
+  sched_id="$existing_id"
 else
   echo "Creating schedule '$SCHEDULE_NAME' (cron: '$CRON_EXPR' $TIMEZONE) ..."
   sbx --cloud schedule create shell "${common_args[@]}"
+  sched_id="$(sbx --cloud schedule ls --json 2>/dev/null \
+    | python3 -I -c '
+import json, sys
+name = sys.argv[1]
+data = json.load(sys.stdin)
+items = data if isinstance(data, list) else data.get("schedules", data.get("items", []))
+for s in items:
+    if isinstance(s, dict) and s.get("name") == name:
+        print(s.get("id", ""))
+        break
+' "$SCHEDULE_NAME" 2>/dev/null || true)"
 fi
 
 echo
-echo "Rotator schedule '$SCHEDULE_NAME' configured."
+echo "Rotator schedule '$SCHEDULE_NAME' configured${sched_id:+ ($sched_id)}."
 echo "  Target sandbox: $SANDBOX_NAME (volume: $SANDBOX_VOLUME, type: $SANDBOX_TYPE, ttl: $SANDBOX_TTL)"
 echo "  Cadence:        cron '$CRON_EXPR' ($TIMEZONE)"
-echo "  Test now:       sbx --cloud schedule run $SCHEDULE_NAME"
-echo "  Inspect runs:   sbx --cloud schedule runs $SCHEDULE_NAME"
+echo "  Script ref:     $SCRIPT_REF"
+if [ -n "${sched_id:-}" ]; then
+  echo "  Test now:       sbx --cloud schedule run $sched_id"
+  echo "  Inspect runs:   sbx --cloud schedule runs $sched_id"
+else
+  echo "  List schedules: sbx --cloud schedule ls"
+fi

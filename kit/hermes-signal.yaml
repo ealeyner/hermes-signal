@@ -218,10 +218,16 @@ capabilities:
           skills, memories, cron, DBs) and working files in `~/workspace`. On
           cloud sandboxes with a persistent volume attached, the host admin
           plane automatically snapshots `~/.hermes` and compact `~/workspace`
-          files to `/var/lib/hermes-signal` (invisible from inside `hs-hermes`
-          by design) every 30 minutes and on stop/rotate, and restores them on
-          recreate. `~/.cache`, `~/.local`, and `~/.config` are local container
-          volumes only.
+          files (excluding `node_modules`, `.venv`, `__pycache__`, `.cache`) to
+          `/var/lib/hermes-signal` (invisible from inside `hs-hermes` by
+          design) every 30 minutes and on stop/rotate — even when
+          `autoUpdate=false` — and records the last snapshot timestamp and
+          workspace status in `~/.hermes/.last-save.json`. `~/.cache`,
+          `~/.local`, and `~/.config` are local container volumes only.
+        - **Pluggable CLI sidecars:** Sidecars exposed as CLI shims (e.g.
+          `gog`) run in their own container via HTTP (`hs-cli-shim`) — stdout
+          and stderr are buffered until completion, there is no PTY, and file
+          paths refer to the sidecar's filesystem rather than `~/workspace`.
         - **Updates & gateway:** The admin plane checks daily at 00:30 Pacific
           (configurable via `autoUpdateTime`/`autoUpdateTz`) for updated
           container images (and notifies the operator on Signal if the root VM

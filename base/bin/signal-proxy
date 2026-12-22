@@ -1,26 +1,26 @@
 #!/usr/bin/env python3
-"""Filtering HTTP/SSE proxy in front of signal-cli daemon inside hs-signal.
+"""Hardened filtering HTTP/SSE proxy in front of signal-cli inside hs-signal.
 
 signal-cli binds loopback (127.0.0.1:8081) while this proxy listens on
 0.0.0.0:8080 for hs-hermes.
 
-In HS_SIGNAL_MODE=note-to-self (default):
-  * GET /api/v1/events (SSE): forwards ONLY "Note to Self" messages addressed
-    to the linked account itself (no other DMs, no groups, no sync messages
-    sent to other contacts, no receipts/typing/calls). Dropped events are
-    discarded in memory and never forwarded or logged.
-  * POST /api/v1/rpc:
-      - listContacts: filtered to return ONLY the linked account itself (so
-        Hermes can map its own number <-> UUID without seeing other contacts).
-      - send / sendTyping / sendReaction / remoteDelete: allowed ONLY when
-        addressed exclusively to the linked account (no groups, no other users).
-      - getAttachment: allowed ONLY for attachment IDs observed on Note-to-Self
-        messages.
-      - version / listAccounts: allowed.
-      - all other RPC methods: rejected with JSON-RPC error -32600.
-  * GET /api/v1/check: passed through unchanged.
-
-In HS_SIGNAL_MODE=all: transparent proxy (for dedicated bot numbers / groups).
+Security guarantees:
+  * Caller IP restriction: when HS_ALLOWED_CLIENT_IP is set (default 172.30.0.10,
+    i.e. hs-hermes), requests from other containers on hs-net (browser, sidecars)
+    are rejected with HTTP 403.
+  * Strict route allowlist (fail-closed): only GET /api/v1/check,
+    GET /api/v1/events, and POST /api/v1/rpc are accepted; all other routes
+    return HTTP 404.
+  * Local-file attachment exfiltration guard (both modes): signal-cli runs in
+    hs-signal where Signal identity keys live (/data/signal-cli). Local-file
+    `attachments`/`attachment` parameters are rejected on `send` so a
+    compromised agent cannot read /data/signal-cli files via Signal.
+  * Typed per-method RPC reconstruction in HS_SIGNAL_MODE=note-to-self:
+    raw caller `params` are never forwarded. Every permitted method is rebuilt
+    with an explicit schema bound to the single linked account and exclusively
+    addressed to self (Note to Self). Attachment IDs for getAttachment are
+    scoped to the active account and cleared on account change.
+  * Bounded request/response sizes and SSE concurrency.
 """
 from collections import OrderedDict
 import http.client
@@ -28,6 +28,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import os
 import signal
+import socket
 import sys
 import threading
 
@@ -38,9 +39,25 @@ UPSTREAM_PORT = int(sys.argv[4]) if len(sys.argv) > 4 else 8081
 
 MODE = os.environ.get("HS_SIGNAL_MODE", "note-to-self").strip().lower()
 DATA_DIR = os.environ.get("HS_SIGNAL_DATA", "/data/signal-cli")
+ALLOWED_CLIENT_IP = os.environ.get("HS_ALLOWED_CLIENT_IP", "").strip()
+
+MAX_RPC_BODY = 2 * 1024 * 1024       # 2 MiB max incoming RPC request
+MAX_UPSTREAM_BODY = 16 * 1024 * 1024 # 16 MiB max aggregate response per HTTP call
+MAX_BATCH_ITEMS = 20
+MAX_SSE_CLIENTS = 8
+
+# Local-file fields that signal-cli reads from the hs-signal filesystem.
+_FILE_PARAM_KEYS = ("attachments", "attachment", "previewImage", "avatar", "sticker")
+# Account-administration methods blocked even in `all` mode.
+_ADMIN_METHODS = frozenset({
+    "link", "register", "verify", "unregister", "deleteLocalAccountData",
+    "updateAccount", "setPin", "removePin", "startLink", "finishLink",
+})
 
 _state_lock = threading.Lock()
-_allowed_attachments: OrderedDict[str, None] = OrderedDict()
+_sse_sem = threading.BoundedSemaphore(MAX_SSE_CLIENTS)
+_allowed_attachments: OrderedDict[tuple[str, str], None] = OrderedDict()
+_last_account_key = ""
 _MAX_ATTACHMENTS = 512
 
 
@@ -60,39 +77,42 @@ def _load_self_ids() -> tuple[str, str]:
     return "", ""
 
 
-def _is_self(val, self_num: str, self_uuid: str) -> bool:
-    if not isinstance(val, str):
-        return False
-    v = val.strip()
-    if not v:
-        return False
-    if self_num and v == self_num:
-        return True
-    if self_uuid and v.lower() == self_uuid.lower():
-        return True
-    return False
+def _acct_key(self_num: str, self_uuid: str) -> str:
+    return f"{self_num}|{self_uuid.lower()}"
 
 
-def _record_attachments(msg: dict) -> None:
+def _sync_account_scope_locked(self_num: str, self_uuid: str) -> str:
+    global _last_account_key
+    key = _acct_key(self_num, self_uuid)
+    if key != _last_account_key:
+        _allowed_attachments.clear()
+        _last_account_key = key
+    return key
+
+
+def _record_attachments(msg: dict, self_num: str, self_uuid: str) -> None:
     atts = msg.get("attachments")
     if not isinstance(atts, list):
         return
     with _state_lock:
+        akey = _sync_account_scope_locked(self_num, self_uuid)
         for att in atts:
             if isinstance(att, dict):
                 aid = att.get("id")
                 if isinstance(aid, str) and aid:
-                    _allowed_attachments[aid] = None
-                    _allowed_attachments.move_to_end(aid)
+                    item = (akey, aid)
+                    _allowed_attachments[item] = None
+                    _allowed_attachments.move_to_end(item)
         while len(_allowed_attachments) > _MAX_ATTACHMENTS:
             _allowed_attachments.popitem(last=False)
 
 
-def _attachment_allowed(aid) -> bool:
+def _attachment_allowed(aid, self_num: str, self_uuid: str) -> bool:
     if not isinstance(aid, str) or not aid:
         return False
     with _state_lock:
-        return aid in _allowed_attachments
+        akey = _sync_account_scope_locked(self_num, self_uuid)
+        return (akey, aid) in _allowed_attachments
 
 
 def is_note_to_self_event(payload: dict, self_num: str, self_uuid: str) -> bool:
@@ -116,7 +136,7 @@ def is_note_to_self_event(payload: dict, self_num: str, self_uuid: str) -> bool:
                 or _is_self(sent.get("destination"), self_num, self_uuid)
                 or _is_self(sent.get("destinationUuid"), self_num, self_uuid)
             ):
-                _record_attachments(sent)
+                _record_attachments(sent, self_num, self_uuid)
                 return True
         return False
 
@@ -128,63 +148,236 @@ def is_note_to_self_event(payload: dict, self_num: str, self_uuid: str) -> bool:
             or _is_self(env.get("source"), self_num, self_uuid)
             or _is_self(env.get("sourceUuid"), self_num, self_uuid)
         ):
-            _record_attachments(dm)
+            _record_attachments(dm, self_num, self_uuid)
             return True
 
     return False
 
 
-def _rpc_error(req_id, message: str = "blocked by note-to-self mode") -> dict:
+def _rpc_error(req_id, message: str = "blocked by signal-proxy policy") -> dict:
     return {"jsonrpc": "2.0", "id": req_id, "error": {"code": -32600, "message": message}}
 
 
-def check_rpc_allowed(req: dict, self_num: str, self_uuid: str) -> tuple[bool, bool]:
-    """Return (allowed, filter_contacts_result) for a single JSON-RPC request."""
+def _is_self(val, self_num: str, self_uuid: str) -> bool:
+    if not isinstance(val, str):
+        return False
+    v = val.strip()
+    if not v:
+        return False
+    if self_num and v == self_num:
+        return True
+    if self_uuid and v.lower() == self_uuid.lower():
+        return True
+    return False
+
+
+def _has_forbidden_attachment(params: dict) -> bool:
+    """Reject local-file parameters (signal-cli reads local paths in hs-signal)."""
+    for k in _FILE_PARAM_KEYS:
+        val = params.get(k)
+        if val is not None and val != [] and val != "":
+            return True
+    return False
+
+
+def _extract_str_list(val) -> list[str] | None:
+    if isinstance(val, str):
+        return [val]
+    if isinstance(val, list) and all(isinstance(x, str) for x in val):
+        return list(val)
+    return None
+
+
+def build_safe_rpc(req: dict, self_num: str, self_uuid: str, mode: str = MODE) -> tuple[dict | None, bool, str]:
+    """Validate and reconstruct a single JSON-RPC request.
+
+    Returns (rebuilt_req_or_None, filter_contacts_result, error_message).
+    """
+    if not isinstance(req, dict):
+        return None, False, "invalid request"
     method = req.get("method")
-    params = req.get("params") or {}
+    if not isinstance(method, str) or not method:
+        return None, False, "missing method"
+    params = req.get("params")
+    if params is None:
+        params = {}
     if not isinstance(params, dict):
-        return False, False
+        return None, False, "params must be an object"
+
+    req_id = req.get("id")
+
+    # Even in `all` mode, block account-admin methods and any local-file
+    # parameters (attachments, previewImage, avatar, sticker) so hs-hermes can
+    # never exfiltrate /data/signal-cli keys via signal-cli file reads.
+    if mode == "all":
+        if method in _ADMIN_METHODS:
+            return None, False, f"admin method '{method}' is disabled over signal-proxy"
+        if _has_forbidden_attachment(params):
+            return None, False, "local-file parameters (attachments/avatar/previewImage) are disabled in hs-signal"
+        out = {"jsonrpc": "2.0", "method": method, "params": params}
+        if "id" in req:
+            out["id"] = req_id
+        return out, False, ""
+
+    # --- Strict typed note-to-self mode ---
+    def _wrap(new_params: dict | None) -> dict:
+        obj: dict = {"jsonrpc": "2.0", "method": method}
+        if "id" in req:
+            obj["id"] = req_id
+        if new_params is not None:
+            obj["params"] = new_params
+        return obj
 
     if method in ("version", "listAccounts"):
-        return True, False
+        return _wrap({}), False, ""
+
+    if not (self_num or self_uuid):
+        return None, False, "no Signal account linked"
+
+    account_id = self_num or self_uuid
+
+    # Reject explicit spoofing of another account.
+    if "account" in params and params["account"] is not None:
+        if not _is_self(params["account"], self_num, self_uuid):
+            return None, False, "account mismatch blocked by note-to-self mode"
 
     if method == "listContacts":
-        return True, True
+        return _wrap({"account": account_id}), True, ""
 
     if method == "getContact":
-        return _is_self(params.get("recipient"), self_num, self_uuid), False
+        if not _is_self(params.get("recipient"), self_num, self_uuid):
+            return None, False, "blocked by note-to-self mode"
+        return _wrap({"account": account_id, "recipient": account_id}), False, ""
 
     if method == "getAttachment":
-        return _attachment_allowed(params.get("id")), False
+        aid = params.get("id")
+        if not _attachment_allowed(aid, self_num, self_uuid):
+            return None, False, "attachment not observed on a note-to-self message"
+        return _wrap({"account": account_id, "id": aid}), False, ""
 
+    # Destination-bearing methods: reject groups, usernames, stories, and non-self targets.
     if method in ("send", "sendTyping", "sendReaction", "remoteDelete"):
-        if params.get("groupId") or params.get("groupIds"):
-            return False, False
-        targets = []
-        for key in ("recipient", "recipients", "targetAuthor"):
-            val = params.get(key)
-            if isinstance(val, list):
-                targets.extend(val)
-            elif val is not None:
-                targets.append(val)
-        if not targets:
-            return bool(params.get("noteToSelf")), False
-        return all(_is_self(t, self_num, self_uuid) for t in targets), False
+        for bad_key in ("groupId", "groupIds", "username", "usernames", "story", "notifySelf"):
+            if params.get(bad_key):
+                return None, False, f"'{bad_key}' blocked by note-to-self mode"
 
-    return False, False
+        targets: list[str] = []
+        for tkey in ("recipient", "recipients", "targetAuthor"):
+            if tkey in params and params[tkey] is not None:
+                extracted = _extract_str_list(params[tkey])
+                if extracted is None:
+                    return None, False, f"invalid '{tkey}'"
+                targets.extend(extracted)
+
+        if targets:
+            if not all(_is_self(t, self_num, self_uuid) for t in targets):
+                return None, False, "off-thread recipient blocked by note-to-self mode"
+        elif not params.get("noteToSelf"):
+            return None, False, "recipient required (self only)"
+
+        if method == "send":
+            if _has_forbidden_attachment(params):
+                return None, False, "local-file attachments are disabled in hs-signal"
+            rebuilt: dict = {"account": account_id, "recipient": [account_id]}
+            if "message" in params and params["message"] is not None:
+                if not isinstance(params["message"], str):
+                    return None, False, "message must be a string"
+                rebuilt["message"] = params["message"]
+            for str_key in ("quoteMessage", "previewUrl", "previewTitle", "previewDescription"):
+                if str_key in params and params[str_key] is not None:
+                    if not isinstance(params[str_key], str):
+                        return None, False, f"{str_key} must be a string"
+                    rebuilt[str_key] = params[str_key]
+            for int_key in ("quoteTimestamp", "editTimestamp"):
+                if int_key in params and params[int_key] is not None:
+                    if not isinstance(params[int_key], int) or isinstance(params[int_key], bool):
+                        return None, False, f"{int_key} must be an integer"
+                    rebuilt[int_key] = params[int_key]
+            if "quoteAuthor" in params and params["quoteAuthor"] is not None:
+                if not _is_self(params["quoteAuthor"], self_num, self_uuid):
+                    return None, False, "off-thread quoteAuthor blocked by note-to-self mode"
+                rebuilt["quoteAuthor"] = account_id
+            for list_key in ("mentions", "textStyle", "quoteMention"):
+                if list_key in params and params[list_key] is not None:
+                    vals = _extract_str_list(params[list_key])
+                    if vals is None:
+                        return None, False, f"{list_key} must be a list of strings"
+                    rebuilt[list_key] = vals
+            return _wrap(rebuilt), False, ""
+
+        if method == "sendTyping":
+            rebuilt = {"account": account_id, "recipient": [account_id]}
+            if "stop" in params and params["stop"] is not None:
+                if not isinstance(params["stop"], bool):
+                    return None, False, "stop must be boolean"
+                rebuilt["stop"] = params["stop"]
+            return _wrap(rebuilt), False, ""
+
+        if method == "sendReaction":
+            emoji = params.get("emoji")
+            ts = params.get("targetTimestamp")
+            if not isinstance(emoji, str) or not emoji:
+                return None, False, "emoji required"
+            if not isinstance(ts, int) or isinstance(ts, bool):
+                return None, False, "targetTimestamp must be integer"
+            rebuilt = {
+                "account": account_id,
+                "recipient": [account_id],
+                "targetAuthor": account_id,
+                "targetTimestamp": ts,
+                "emoji": emoji,
+            }
+            if "remove" in params and params["remove"] is not None:
+                if not isinstance(params["remove"], bool):
+                    return None, False, "remove must be boolean"
+                rebuilt["remove"] = params["remove"]
+            return _wrap(rebuilt), False, ""
+
+        if method == "remoteDelete":
+            ts = params.get("targetTimestamp")
+            if not isinstance(ts, int) or isinstance(ts, bool):
+                return None, False, "targetTimestamp must be integer"
+            return _wrap({
+                "account": account_id,
+                "recipient": [account_id],
+                "targetTimestamp": ts,
+            }), False, ""
+
+    return None, False, f"method '{method}' blocked by note-to-self mode"
 
 
 def filter_contacts_response(resp_obj: dict, self_num: str, self_uuid: str) -> dict:
-    """Strip everyone except the linked account itself from listContacts result."""
+    """Strip everyone except the linked account itself; fail closed on unexpected shapes."""
+    if not isinstance(resp_obj, dict):
+        return _rpc_error(None, "unexpected upstream contact response")
+    if "error" in resp_obj:
+        return resp_obj
+    out = dict(resp_obj)
     res = resp_obj.get("result")
     if isinstance(res, list):
-        resp_obj = dict(resp_obj)
-        resp_obj["result"] = [
+        out["result"] = [
             c for c in res
             if isinstance(c, dict)
             and (_is_self(c.get("number"), self_num, self_uuid) or _is_self(c.get("uuid"), self_num, self_uuid))
         ]
-    return resp_obj
+    else:
+        # Fail closed instead of leaking an unexpected upstream structure.
+        out["result"] = []
+    return out
+
+
+def _read_bounded(resp: http.client.HTTPResponse, limit: int) -> bytes:
+    chunks: list[bytes] = []
+    total = 0
+    while True:
+        chunk = resp.read(65536)
+        if not chunk:
+            break
+        total += len(chunk)
+        if total > limit:
+            raise ValueError(f"upstream response exceeded {limit} bytes")
+        chunks.append(chunk)
+    return b"".join(chunks)
 
 
 class SignalProxyHandler(BaseHTTPRequestHandler):
@@ -193,6 +386,12 @@ class SignalProxyHandler(BaseHTTPRequestHandler):
     def log_message(self, format, *args):
         # Never log requests, paths, numbers, or dropped events.
         pass
+
+    def _check_caller(self) -> bool:
+        if ALLOWED_CLIENT_IP and self.client_address[0] not in (ALLOWED_CLIENT_IP, "127.0.0.1"):
+            self._send_json(403, {"error": "forbidden caller"})
+            return False
+        return True
 
     def _send_json(self, status: int, obj) -> None:
         raw = json.dumps(obj).encode("utf-8")
@@ -204,23 +403,13 @@ class SignalProxyHandler(BaseHTTPRequestHandler):
         self.wfile.write(raw)
         self.wfile.flush()
 
-    def _proxy_simple(self, method: str, body: bytes | None = None) -> None:
-        conn = http.client.HTTPConnection(UPSTREAM_HOST, UPSTREAM_PORT, timeout=30)
+    def _proxy_check(self) -> None:
+        conn = http.client.HTTPConnection(UPSTREAM_HOST, UPSTREAM_PORT, timeout=10)
         try:
-            hdrs = {}
-            if "Content-Type" in self.headers:
-                hdrs["Content-Type"] = self.headers["Content-Type"]
-            if "Accept" in self.headers:
-                hdrs["Accept"] = self.headers["Accept"]
-            conn.request(method, self.path, body=body, headers=hdrs)
+            conn.request("GET", "/api/v1/check")
             resp = conn.getresponse()
-            data = resp.read()
+            data = _read_bounded(resp, 65536)
             self.send_response(resp.status, resp.reason)
-            for k, v in resp.getheaders():
-                kl = k.lower()
-                if kl in ("transfer-encoding", "connection", "content-length"):
-                    continue
-                self.send_header(k, v)
             self.send_header("Content-Length", str(len(data)))
             self.send_header("Connection", "close")
             self.end_headers()
@@ -236,9 +425,13 @@ class SignalProxyHandler(BaseHTTPRequestHandler):
             conn.close()
 
     def _proxy_sse(self) -> None:
+        if not _sse_sem.acquire(blocking=False):
+            self._send_json(503, {"error": "too many active SSE streams"})
+            return
+        headers_sent = False
         conn = http.client.HTTPConnection(UPSTREAM_HOST, UPSTREAM_PORT, timeout=None)
         try:
-            conn.request("GET", self.path, headers={"Accept": "text/event-stream"})
+            conn.request("GET", "/api/v1/events", headers={"Accept": "text/event-stream"})
             resp = conn.getresponse()
             self.send_response(resp.status, resp.reason)
             self.send_header("Content-Type", resp.getheader("Content-Type") or "text/event-stream; charset=utf-8")
@@ -246,10 +439,11 @@ class SignalProxyHandler(BaseHTTPRequestHandler):
             self.send_header("Connection", "close")
             self.end_headers()
             self.wfile.flush()
+            headers_sent = True
 
             if MODE == "all":
                 while True:
-                    line = resp.readline()
+                    line = resp.readline(65536)
                     if not line:
                         break
                     self.wfile.write(line)
@@ -257,21 +451,28 @@ class SignalProxyHandler(BaseHTTPRequestHandler):
                 return
 
             buf: list[bytes] = []
+            buf_bytes = 0
+            dropping = False
             while True:
-                line = resp.readline()
+                line = resp.readline(65536)
                 if not line:
                     break
-                buf.append(line)
                 if line in (b"\n", b"\r\n"):
+                    if dropping:
+                        dropping = False
+                        buf.clear()
+                        buf_bytes = 0
+                        continue
+                    buf.append(line)
                     block = b"".join(buf)
                     buf.clear()
-                    # Forward SSE keepalive comment blocks unchanged.
+                    buf_bytes = 0
                     data_parts = [
                         ln[5:].strip() for ln in block.splitlines()
                         if ln.startswith(b"data:")
                     ]
                     if not data_parts:
-                        self.wfile.write(block)
+                        self.wfile.write(b": keepalive\n\n")
                         self.wfile.flush()
                         continue
                     try:
@@ -282,45 +483,80 @@ class SignalProxyHandler(BaseHTTPRequestHandler):
                     if isinstance(payload, dict) and is_note_to_self_event(payload, self_num, self_uuid):
                         self.wfile.write(block)
                         self.wfile.flush()
+                elif not dropping:
+                    buf.append(line)
+                    buf_bytes += len(line)
+                    if buf_bytes > MAX_UPSTREAM_BODY:
+                        dropping = True
+                        buf.clear()
+                        buf_bytes = 0
         except (BrokenPipeError, ConnectionResetError):
             pass
         except Exception:
-            try:
-                self.send_response(503)
-                self.send_header("Content-Length", "0")
-                self.send_header("Connection", "close")
-                self.end_headers()
-            except Exception:
-                pass
+            if not headers_sent:
+                try:
+                    self.send_response(503)
+                    self.send_header("Content-Length", "0")
+                    self.send_header("Connection", "close")
+                    self.end_headers()
+                except Exception:
+                    pass
         finally:
             conn.close()
+            _sse_sem.release()
 
-    def _call_upstream_rpc(self, payload_obj) -> tuple[int, object]:
+    def _call_upstream_rpc(self, payload_obj, max_bytes: int = MAX_UPSTREAM_BODY) -> tuple[int, object, int]:
         conn = http.client.HTTPConnection(UPSTREAM_HOST, UPSTREAM_PORT, timeout=30)
         try:
             raw = json.dumps(payload_obj).encode("utf-8")
-            conn.request("POST", self.path, body=raw, headers={"Content-Type": "application/json"})
+            conn.request("POST", "/api/v1/rpc", body=raw, headers={"Content-Type": "application/json"})
             resp = conn.getresponse()
-            body = resp.read()
-            return resp.status, json.loads(body.decode("utf-8")) if body else {}
+            body = _read_bounded(resp, max_bytes)
+            return resp.status, (json.loads(body.decode("utf-8")) if body else None), len(body)
         finally:
             conn.close()
 
     def do_GET(self) -> None:
+        if not self._check_caller():
+            return
         path_only = self.path.split("?", 1)[0]
         if path_only == "/api/v1/events":
             self._proxy_sse()
+        elif path_only == "/api/v1/check":
+            self.connection.settimeout(15)
+            self._proxy_check()
         else:
-            self._proxy_simple("GET")
+            self._send_json(404, {"error": "route not allowed"})
 
     def do_POST(self) -> None:
-        length = int(self.headers.get("Content-Length") or 0)
-        body = self.rfile.read(length) if length > 0 else b""
+        self.connection.settimeout(30)
+        if not self._check_caller():
+            return
         path_only = self.path.split("?", 1)[0]
-        if MODE == "all" or path_only != "/api/v1/rpc":
-            self._proxy_simple("POST", body)
+        if path_only != "/api/v1/rpc":
+            self._send_json(404, {"error": "route not allowed"})
             return
 
+        if "Transfer-Encoding" in self.headers:
+            self._send_json(411, _rpc_error(None, "chunked transfer encoding not supported"))
+            return
+        cl_raw = self.headers.get("Content-Length")
+        if cl_raw is None:
+            self._send_json(411, _rpc_error(None, "Content-Length required"))
+            return
+        try:
+            length = int(cl_raw)
+        except ValueError:
+            self._send_json(400, _rpc_error(None, "invalid Content-Length"))
+            return
+        if length < 0 or length > MAX_RPC_BODY:
+            self._send_json(413, _rpc_error(None, "request too large"))
+            return
+
+        body = self.rfile.read(length) if length > 0 else b""
+        if len(body) != length:
+            self._send_json(400, _rpc_error(None, "truncated request body"))
+            return
         try:
             req_obj = json.loads(body.decode("utf-8"))
         except Exception:
@@ -328,30 +564,58 @@ class SignalProxyHandler(BaseHTTPRequestHandler):
             return
 
         self_num, self_uuid = _load_self_ids()
+        remaining_bytes = MAX_UPSTREAM_BODY
 
         def handle_one(req):
+            nonlocal remaining_bytes
             if not isinstance(req, dict):
                 return _rpc_error(None, "invalid request")
-            allowed, filter_contacts = check_rpc_allowed(req, self_num, self_uuid)
-            if not allowed:
-                return _rpc_error(req.get("id"))
-            status, resp_obj = self._call_upstream_rpc(req)
-            if filter_contacts and isinstance(resp_obj, dict):
+            rebuilt, filter_contacts, err = build_safe_rpc(req, self_num, self_uuid, MODE)
+            if rebuilt is None:
+                return _rpc_error(req.get("id"), err)
+            if remaining_bytes <= 0:
+                return _rpc_error(req.get("id"), "batch response budget exceeded")
+            try:
+                _, resp_obj, nbytes = self._call_upstream_rpc(rebuilt, max_bytes=remaining_bytes)
+                remaining_bytes = max(0, remaining_bytes - nbytes)
+            except ValueError:
+                return _rpc_error(req.get("id"), "upstream response too large")
+            except Exception:
+                return _rpc_error(req.get("id"), "signal-cli unavailable")
+            if resp_obj is None:
+                return None
+            if filter_contacts:
                 resp_obj = filter_contacts_response(resp_obj, self_num, self_uuid)
             return resp_obj
 
-        try:
-            if isinstance(req_obj, list):
-                self._send_json(200, [handle_one(item) for item in req_obj])
+        if isinstance(req_obj, list):
+            if not req_obj or len(req_obj) > MAX_BATCH_ITEMS:
+                self._send_json(400, _rpc_error(None, "batch must contain 1..20 items"))
+                return
+            results = [r for r in (handle_one(item) for item in req_obj) if r is not None]
+            self._send_json(200, results)
+        else:
+            res = handle_one(req_obj)
+            if res is None:
+                self.send_response(204)
+                self.send_header("Content-Length", "0")
+                self.send_header("Connection", "close")
+                self.end_headers()
             else:
-                self._send_json(200, handle_one(req_obj))
-        except Exception:
-            self._send_json(503, _rpc_error(req_obj.get("id") if isinstance(req_obj, dict) else None, "signal-cli unavailable"))
+                self._send_json(200, res)
 
 
 class ReusableThreadingHTTPServer(ThreadingHTTPServer):
     allow_reuse_address = True
     daemon_threads = True
+
+    def server_bind(self):
+        # Skip socket.getfqdn() reverse-DNS lookup, which can stall startup.
+        self.socket.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        self.socket.bind(self.server_address)
+        host, port = self.server_address[:2]
+        self.server_name = str(host)
+        self.server_port = int(port)
 
 
 def main() -> None:
