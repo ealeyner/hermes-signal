@@ -1,0 +1,24 @@
+#!/bin/bash
+# PID 1 child of the Lightpanda browser container: exposes DevTools (CDP) on
+# port 9222 with telemetry disabled and all HTTP(S) traffic routed through the
+# sandbox egress proxy. Uses libcurl, which honors CURL_CA_BUNDLE for the
+# sandbox proxy CA automatically.
+set -uo pipefail
+export HOME="${HOME:-/tmp}"
+export LIGHTPANDA_DISABLE_TELEMETRY=true
+
+LISTEN_IP="${HS_BROWSER_IP:-0.0.0.0}"
+PROXY="${HTTPS_PROXY:-${https_proxy:-${HTTP_PROXY:-${http_proxy:-}}}}"
+
+args=(
+  serve
+  --host "$LISTEN_IP"
+  --port 9222
+  --advertise-host "$LISTEN_IP"
+  --disable-metrics
+)
+if [ -n "$PROXY" ]; then
+  args+=(--http-proxy "$PROXY")
+fi
+
+exec /usr/local/bin/lightpanda "${args[@]}"

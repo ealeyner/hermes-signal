@@ -32,7 +32,7 @@ Pass with `--kit-arg hermes-signal.<name>=<value>` (or via `scripts/setup-cloud.
 | `autoUpdate` | `true` | Check daily for newer DHI container images (`hermes`, `signal`, `browser`), auto-upgrade containers in place, and alert on Signal if the root `sbx/shell` image moved forward |
 | `autoUpdateTime` | `00:30` | Daily 24h `HH:MM` time in `autoUpdateTz` for in-place container updates (default `00:30` so an optional `01:00` root-VM rotator never collides) |
 | `autoUpdateTz` | `America/Los_Angeles` | IANA timezone for `autoUpdateTime` |
-| `browser` | `true` | Run the isolated Chromium container (`false` skips pulling/running `hs-browser` for leaner pulls and lower memory) |
+| `browser` | `true` | Browser container mode: `true`/`chromium` (default, Chromium Headless Shell with real screenshots), `lightpanda` (~20 MB RAM, text-first DOM/JS, no pixel screenshots), or `false` (disabled) |
 | `signalMode` | `note-to-self` | `note-to-self` drops all non-Note-to-Self chats/contacts/groups inside `hs-signal` before Hermes ever sees them; set `all` for a dedicated bot number |
 | `skillsRepo` | empty | Git URL of an [agentskills.io](https://agentskills.io) skills repo mounted via `skills.external_dirs` and fast-forwarded on each start if clean |
 | `skillsRef` | empty | Branch or tag of `skillsRepo` (empty = default branch) |
@@ -66,8 +66,9 @@ Run from the sandbox admin shell (`sbx exec -it <name> bash` or `sbx --cloud exe
 | Force-pull & recreate containers | `hermes-signal upgrade` |
 | Flush Hermes state to cloud volume | `hermes-signal save` |
 | Portable backup / restore | `hermes-signal backup [out.tar.gz]` · `hermes-signal restore <archive.tar.gz>` |
-| Logs | `hermes-signal logs gateway\|signal\|browser\|bootstrap\|autoupdate` |
-| Restart | `hermes gateway restart` · `hermes-signal restart signal\|browser\|gateway\|all` |
+| Logs | `hermes-signal logs gateway\|signal\|browser\|bootstrap\|autoupdate\|<sidecar>` |
+| Restart | `hermes gateway restart` · `hermes-signal restart signal\|browser\|gateway\|autoupdate\|<sidecar>\|all` |
+| Pluggable sidecars | `hermes-signal sidecar list\|add\|remove\|exec` (see [`docs/sidecars.md`](sidecars.md)) |
 | Forget local Signal link | `hermes-signal reset` |
 | Container shell / debug | `hermes-containers status \| logs <role> \| shell <role> \| check` |
 

@@ -8,8 +8,9 @@
 #   hermes-signal allow +1555...[,+1555...]          set SIGNAL_ALLOWED_USERS
 #   hermes-signal status                             service health
 #   hermes-signal doctor                             end-to-end checks, incl. the lockdown
-#   hermes-signal logs [signal|gateway|browser|bootstrap|autoupdate]
-#   hermes-signal restart [signal|gateway|browser|autoupdate|all]
+#   hermes-signal logs [signal|gateway|browser|bootstrap|autoupdate|<sidecar>]
+#   hermes-signal restart [signal|gateway|browser|autoupdate|<sidecar>|all]
+#   hermes-signal sidecar <list|add|remove|exec> ... manage isolated sidecar containers
 #   hermes-signal update                             check for newer DHI images now (upgrades containers + checks root image)
 #   hermes-signal upgrade                            force-pull newest container images and recreate containers
 #   hermes-signal backup [archive.tar.gz]            snapshot Hermes state + Signal keys (~10-15 MB, excludes caches)
@@ -134,6 +135,8 @@ cmd_doctor() {
   /opt/hermes-signal/bin/hermes-containers check | sed 's/^/ /'
   if ! browser_enabled; then
     echo "        browser: disabled (kit arg browser=false)"
+  else
+    echo "        browser: $(browser_mode)"
   fi
   echo "Hermes"
   check "Hermes packaged in DHI container" "$H test -x $HERMES_REAL_BIN" "docker logs $HS_HERMES_CTR"
@@ -157,8 +160,9 @@ cmd_doctor() {
   if [ -n "${GH_TOKEN:-}" ]; then
     check "proxy GitHub token forwarded to hs-hermes" "$H sh -c '[ -n \"\${GH_TOKEN:-}\" ]'" "hermes-containers up (recreate container to pass GH_TOKEN)"
   fi
-  local c ctrs=("$HS_HERMES_CTR" "$HS_SIGNAL_CTR") oom
+  local c sc ctrs=("$HS_HERMES_CTR" "$HS_SIGNAL_CTR") oom
   browser_enabled && ctrs+=("$HS_BROWSER_CTR")
+  while IFS= read -r sc; do [ -n "$sc" ] && ctrs+=("hs-$sc"); done < <(sidecar_names)
   for c in "${ctrs[@]}"; do
     if ctr_running "$c"; then
       oom="$(docker exec "$c" sh -c 'oom=0; [ -r /sys/fs/cgroup/memory.events ] && while read -r k v; do [ "$k" = oom_kill ] && oom="$v"; done < /sys/fs/cgroup/memory.events; echo "$oom"' 2>/dev/null || echo 0)"
@@ -180,8 +184,8 @@ cmd_doctor() {
 }
 
 cmd_logs() {
-  local d="$HERMES_HOME/logs"
-  case "${1:-gateway}" in
+  local d="$HERMES_HOME/logs" target="${1:-gateway}"
+  case "$target" in
     signal)     exec docker logs --tail 100 -f "$HS_SIGNAL_CTR" ;;
     browser)
       browser_enabled || die "browser container is disabled (kit arg browser=false)"
@@ -189,13 +193,18 @@ cmd_logs() {
     gateway)    tail -n 100 -F "$d/supervisor/gateway.log" ;;
     bootstrap)  tail -n 100 -F "$d/kit-bootstrap.log" ;;
     autoupdate) tail -n 100 -F "$HS_AUTOUPDATE_DIR/autoupdate.log" ;;
-    *) die "logs: signal|gateway|browser|bootstrap|autoupdate" ;;
+    *)
+      if sidecar_conf_path "$target" >/dev/null 2>&1; then
+        exec docker logs --tail 100 -f "hs-$target"
+      fi
+      die "logs: signal|gateway|browser|bootstrap|autoupdate|<sidecar>" ;;
   esac
 }
 
 cmd_restart() {
+  local target="${1:-all}" sc ctrs=()
   ensure_services
-  case "${1:-all}" in
+  case "$target" in
     signal)     docker restart "$HS_SIGNAL_CTR" >/dev/null ;;
     browser)
       browser_enabled || die "browser container is disabled (kit arg browser=false)"
@@ -209,13 +218,17 @@ cmd_restart() {
       setsid -f /opt/hermes-signal/bin/hermes-autoupdate daemon >/dev/null 2>&1 </dev/null
       echo "hermes-autoupdate restarted" ;;
     all)
-      if browser_enabled; then
-        docker restart "$HS_SIGNAL_CTR" "$HS_BROWSER_CTR" >/dev/null
-      else
-        docker restart "$HS_SIGNAL_CTR" >/dev/null
-      fi
+      ctrs=("$HS_SIGNAL_CTR")
+      browser_enabled && ctrs+=("$HS_BROWSER_CTR")
+      while IFS= read -r sc; do [ -n "$sc" ] && ctrs+=("hs-$sc"); done < <(sidecar_names)
+      docker restart "${ctrs[@]}" >/dev/null
       gwctl restart hermes-gateway ;;
-    *) die "restart: signal|gateway|browser|autoupdate|all" ;;
+    *)
+      if sidecar_conf_path "$target" >/dev/null 2>&1; then
+        docker restart "hs-$target" >/dev/null
+      else
+        die "restart: signal|gateway|browser|autoupdate|<sidecar>|all"
+      fi ;;
   esac
 }
 
@@ -454,6 +467,106 @@ cmd_restore() {
   echo "Restored from $src. Check health with: hermes-signal doctor"
 }
 
+cmd_sidecar() {
+  local sub="${1:-list}"
+  shift || true
+  case "$sub" in
+    list|ls)
+      local sc found=0 state shims
+      while IFS= read -r sc; do
+        [ -n "$sc" ] || continue
+        found=1
+        if sidecar_load "$sc"; then
+          state="$(docker inspect -f '{{.State.Status}}' "hs-$sc" 2>/dev/null || echo 'not created')"
+          shims="${SC_CLI_SHIMS[*]:-none}"
+          printf '  %-14s %-12s image=%s  shims=%s  (%s)\n' "$sc" "$state" "$SC_IMAGE" "$shims" "$SC_CONF"
+        fi
+      done < <(sidecar_names)
+      [ "$found" = 1 ] || echo "No sidecars configured. Drop a .conf in $HS_SIDECARS_DIR or run: hermes-signal sidecar add <name> <image> ..."
+      ;;
+    add)
+      local name="${1:-}" image="${2:-}"
+      [ -n "$name" ] && [ -n "$image" ] || die "usage: hermes-signal sidecar add <name> <image> [--shim CMD] [--port PORT] [--data-mount PATH] [--user UID:GID] [--memory MEM] [--memory-low MEM] [--health-path PATH] [--env K=V] [--pass-env VAR] [--hermes-env K=V] [--no-autoupdate]"
+      shift 2
+      sidecar_valid_name "$name" || die "invalid sidecar name '$name' (use lowercase [a-z][a-z0-9-], not reserved)"
+      local user="1002:1002" mem="256m" mem_low="128m" port="" data_mount="" health_path="" auto_update="true"
+      local envs=() pass_envs=() hermes_envs=() shims=()
+      while [ "$#" -gt 0 ]; do
+        case "$1" in
+          --user)          user="${2:?--user requires UID:GID}"; shift 2 ;;
+          --memory)        mem="${2:?--memory requires a size}"; shift 2 ;;
+          --memory-low)    mem_low="${2:?--memory-low requires a size}"; shift 2 ;;
+          --port)          port="${2:?--port requires a port}"; shift 2 ;;
+          --data-mount)    data_mount="${2:?--data-mount requires an absolute path}"; shift 2 ;;
+          --health-path)   health_path="${2:?--health-path requires a path}"; shift 2 ;;
+          --env)           envs+=("${2:?--env requires KEY=VAL}"); shift 2 ;;
+          --pass-env)      pass_envs+=("${2:?--pass-env requires VAR}"); shift 2 ;;
+          --hermes-env)    hermes_envs+=("${2:?--hermes-env requires KEY=VAL}"); shift 2 ;;
+          --shim|--cli-shim) shims+=("${2:?--shim requires a command name}"); shift 2 ;;
+          --no-autoupdate) auto_update="false"; shift ;;
+          *) die "unknown option for sidecar add: $1" ;;
+        esac
+      done
+      [[ "$user" =~ ^([0-9]+):([0-9]+)$ ]] && [ "${BASH_REMATCH[1]}" -ne 0 ] \
+        || die "--user must be non-root numeric uid:gid (got '$user')"
+      local tmp conf="$HS_PERSIST_SIDECARS_DIR/${name}.conf" kv
+      tmp="$(mktemp /tmp/hs-sidecar.XXXXXX.conf)"
+      {
+        printf '# Managed by hermes-signal sidecar add\n'
+        printf 'IMAGE=%s\n' "$image"
+        printf 'USER=%s\n' "$user"
+        printf 'MEMORY=%s\n' "$mem"
+        printf 'MEMORY_LOW=%s\n' "$mem_low"
+        [ -n "$port" ]        && printf 'PORT=%s\n' "$port"
+        [ -n "$data_mount" ]  && printf 'DATA_MOUNT=%s\n' "$data_mount"
+        [ -n "$health_path" ] && printf 'HEALTH_PATH=%s\n' "$health_path"
+        printf 'AUTO_UPDATE=%s\n' "$auto_update"
+        for kv in "${envs[@]}";        do printf 'ENV=%s\n' "$kv"; done
+        for kv in "${pass_envs[@]}";   do printf 'PASS_ENV=%s\n' "$kv"; done
+        for kv in "${hermes_envs[@]}"; do printf 'HERMES_ENV=%s\n' "$kv"; done
+        for kv in "${shims[@]}";       do printf 'CLI_SHIM=%s\n' "$kv"; done
+      } > "$tmp"
+      as_root install -d -m 0755 "$HS_PERSIST_SIDECARS_DIR"
+      as_root mv -f "$tmp" "$conf"
+      as_root chown 0:0 "$conf"
+      as_root chmod 0644 "$conf"
+      if ! sidecar_load "$name"; then
+        as_root rm -f "$conf"
+        die "invalid sidecar configuration; reverted $conf"
+      fi
+      echo "Configured sidecar '$name' ($conf); applying containers ..."
+      /opt/hermes-signal/bin/hermes-containers up
+      ;;
+    remove|rm)
+      local name="${1:-}"
+      [ -n "$name" ] || die "usage: hermes-signal sidecar remove <name>"
+      sidecar_valid_name "$name" || die "invalid sidecar name '$name'"
+      local conf="$HS_PERSIST_SIDECARS_DIR/${name}.conf"
+      if [ -f "$conf" ]; then
+        as_root rm -f "$conf"
+        echo "Removed $conf"
+      elif [ -f "$HS_SIDECARS_DIR/${name}.conf" ]; then
+        die "$name is provided by the image/mixin ($HS_SIDECARS_DIR/${name}.conf) and cannot be removed here"
+      else
+        die "sidecar '$name' is not configured"
+      fi
+      docker rm -f "hs-$name" >/dev/null 2>&1 || true
+      /opt/hermes-signal/bin/hermes-containers up
+      ;;
+    exec)
+      local name="${1:-}" tty=()
+      [ -n "$name" ] || die "usage: hermes-signal sidecar exec <name> <command...>"
+      shift
+      [ "$#" -gt 0 ] || die "usage: hermes-signal sidecar exec <name> <command...>"
+      sidecar_conf_path "$name" >/dev/null 2>&1 || die "unknown sidecar '$name'"
+      if [ -t 0 ] && [ -t 1 ]; then tty=(-it); elif [ ! -t 0 ]; then tty=(-i); fi
+      exec docker exec "${tty[@]}" "hs-$name" "$@"
+      ;;
+    *)
+      die "usage: hermes-signal sidecar <list|add|remove|exec> ..." ;;
+  esac
+}
+
 cmd_reset() {
   read -r -p "Forget the local Signal link? (remove the device from the phone's Linked devices too) [y/N] " a
   [ "$a" = y ] || exit 1
@@ -470,11 +583,12 @@ case "${1:-}" in
   doctor)     cmd_doctor ;;
   logs)       shift; cmd_logs "$@" ;;
   restart)    shift; cmd_restart "$@" ;;
+  sidecar)    shift; cmd_sidecar "$@" ;;
   update)     shift; cmd_update "$@" ;;
   upgrade)    shift; cmd_upgrade "$@" ;;
   backup)     shift; cmd_backup "$@" ;;
   restore)    shift; cmd_restore "$@" ;;
   save)       shift; cmd_save "$@" ;;
   reset)      cmd_reset ;;
-  *) sed -n '2,19p' "$0" | sed 's/^# \{0,1\}//'; exit 2 ;;
+  *) sed -n '2,20p' "$0" | sed 's/^# \{0,1\}//'; exit 2 ;;
 esac

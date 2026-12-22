@@ -204,7 +204,13 @@ run_update() {
   fi
 
   local roles=(hermes signal) role ref repo cur_d new_d changed=()
-  browser_enabled && roles+=(browser)
+  if browser_enabled; then
+    if [ "$(browser_mode)" = "lightpanda" ]; then
+      roles+=(lightpanda)
+    else
+      roles+=(browser)
+    fi
+  fi
 
   for role in "${roles[@]}"; do
     ref="$(image_ref "$role")"

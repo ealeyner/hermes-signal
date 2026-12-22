@@ -9,8 +9,8 @@
 # Used by CI (.github/workflows/publish.yml); also runs locally on a built set.
 set -euo pipefail
 
-workload="${1:?usage: smoke.sh <workload> <hermes> <signal> <browser> [expected-hermes-release]}"
-hermes="${2:?}"; signal="${3:?}"; browser="${4:?}"; expect="${5:-}"
+workload="${1:?usage: smoke.sh <workload> <hermes> <signal> <browser> [expected-hermes-release] [lightpanda]}"
+hermes="${2:?}"; signal="${3:?}"; browser="${4:?}"; expect="${5:-}"; lightpanda="${6:-}"
 here="$(cd "$(dirname "$0")" && pwd)"
 tmp="$(mktemp -d)"
 # Files the containers created are owned by uid 1000, not the CI user: remove them as root in a container.
@@ -45,7 +45,7 @@ out="$(docker run --rm --entrypoint bash "$workload" -c '
 need "bootstrap prepared ~/.hermes cleanly" grep -q '^Hermes state directory ready:' <<<"$out"
 need "hermes-python provides YAML for docker/inference" grep -q '^yaml ok$' <<<"$out"
 need "no 3 GB seed left in workload image" docker run --rm --entrypoint bash "$workload" -c 'test ! -e /opt/hermes-seed'
-need "admin scripts are present and valid" docker run --rm --entrypoint bash "$workload" -c 'for f in hermes-containers hermes-services hermes-signal hermes-autoupdate hermes-bootstrap; do bash -n /opt/hermes-signal/bin/$f; done'
+need "admin scripts are present and valid" docker run --rm --entrypoint bash "$workload" -c 'for f in hermes-containers hermes-services hermes-signal hermes-autoupdate hermes-bootstrap; do bash -n /opt/hermes-signal/bin/$f; done && python3 -c "import ast; ast.parse(open(\"/opt/hermes-signal/bin/hs-cli-shim\").read())"'
 need "autoupdate computes next 00:30 PT window" docker run --rm --entrypoint bash "$workload" -c 'out="$(/opt/hermes-signal/bin/hermes-autoupdate --next)"; echo "$out"; grep -Eq "^[0-9]+ [0-9]{4}-[0-9]{2}-[0-9]{2} 00:30:00 P[SD]T$" <<<"$out"'
 
 echo "== hermes container: DHI Python 3.14 + immutable Hermes"
@@ -87,5 +87,13 @@ if docker run --rm --cap-drop ALL --security-opt no-new-privileges --security-op
   echo "ok    Chromium Headless Shell runs with its own sandbox on"
 else
   echo "::warning::Chromium Headless Shell did not run with its sandbox on on this host (check on a real sandbox: hermes-containers check)"
+fi
+
+if [ -n "$lightpanda" ]; then
+  echo "== lightpanda image: self-contained Lightpanda on DHI Debian 13"
+  LP=(docker run --rm "${RO[@]}" --entrypoint bash "$lightpanda" -c)
+  need "Lightpanda binary present" "${LP[@]}" 'test -x /usr/local/bin/lightpanda'
+  need "lightpanda version runs" "${LP[@]}" 'LIGHTPANDA_DISABLE_TELEMETRY=true /usr/local/bin/lightpanda version'
+  need "lightpanda entrypoint syntax is valid" "${LP[@]}" 'bash -n /opt/hermes-signal/bin/lightpanda-container-entry'
 fi
 echo "smoke test passed"

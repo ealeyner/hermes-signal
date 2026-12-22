@@ -1,0 +1,38 @@
+# syntax=docker/dockerfile:1
+#
+# Optional ultra-light browser container: Docker Hardened Images Debian 13 base
+# + Lightpanda headless browser (Zig + V8, ~17 MB idle RAM, speaks CDP).
+# Enabled via kit arg `browser=lightpanda`. Self-contained: mounts none of
+# Hermes's files, runs as uid 1000 with a read-only rootfs, telemetry off, and
+# all egress forced through the sandbox proxy.
+ARG BASE=dhi.io/debian-base:trixie-dev
+FROM ${BASE}
+ARG TARGETARCH
+ARG LIGHTPANDA_VERSION=1.0.10
+ARG LIGHTPANDA_AMD64_SHA256=72b2d02b9deddbd168e9aef5ee57636fd016585413d26f6d5846d48944343e82
+ARG LIGHTPANDA_ARM64_SHA256=3e48324f29e8894e37794f32d6169b8f5a69bbbeda4744389f8511f0ce6c1260
+USER root
+RUN set -eux; \
+    apt-get update && apt-get install -y --no-install-recommends \
+      bash ca-certificates curl \
+ && rm -rf /var/lib/apt/lists/*; \
+    case "${TARGETARCH}" in \
+      amd64) lp_arch="x86_64";  sha="${LIGHTPANDA_AMD64_SHA256}" ;; \
+      arm64) lp_arch="aarch64"; sha="${LIGHTPANDA_ARM64_SHA256}" ;; \
+      *) echo "unsupported TARGETARCH: ${TARGETARCH}" >&2; exit 1 ;; \
+    esac; \
+    url="https://github.com/lightpanda-io/browser/releases/download/${LIGHTPANDA_VERSION}/lightpanda-${lp_arch}-linux"; \
+    curl -fsSL --retry 3 -o /usr/local/bin/lightpanda "$url"; \
+    echo "${sha}  /usr/local/bin/lightpanda" | sha256sum -c -; \
+    chmod 0755 /usr/local/bin/lightpanda; \
+    apt-get purge -y --auto-remove curl && rm -rf /var/lib/apt/lists/*; \
+    echo 'agent:x:1000:1000::/home/agent:/bin/bash' >> /etc/passwd; \
+    echo 'agent:x:1000:' >> /etc/group; \
+    install -d -o 1000 -g 1000 /home/agent; \
+    chmod 1777 /tmp; \
+    LIGHTPANDA_DISABLE_TELEMETRY=true /usr/local/bin/lightpanda version
+COPY --chmod=0755 bin/lightpanda-container-entry /opt/hermes-signal/bin/
+ENV HERMES_SIGNAL_ROLE=browser-container \
+    LIGHTPANDA_DISABLE_TELEMETRY=true
+USER 1000:1000
+ENTRYPOINT ["/opt/hermes-signal/bin/lightpanda-container-entry"]

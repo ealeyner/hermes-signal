@@ -1,0 +1,84 @@
+#!/usr/bin/env python3
+"""Generic CLI-over-HTTP shim for isolated hermes-signal sidecar containers.
+
+Bind-mounted read-only inside hs-hermes at /usr/local/bin/<cmd> whenever a
+sidecar .conf declares `CLI_SHIM=<cmd>`. Forwards argv + stdin directly over
+hs-net to the sidecar's HTTP bridge (bypassing the egress proxy) so the agent
+can invoke CLIs like `gog` or `o365` normally while OAuth tokens stay locked
+inside the sidecar container.
+"""
+import base64
+import json
+import os
+import re
+import sys
+import urllib.error
+import urllib.request
+
+
+def _env_key(cmd: str) -> str:
+    return "HS_CLI_SHIM_" + re.sub(r"[^A-Za-z0-9]", "_", cmd).upper()
+
+
+def main() -> int:
+    cmd = os.path.basename(sys.argv[0])
+    url = os.environ.get(_env_key(cmd)) or f"http://{cmd}:8080/exec"
+    timeout = int(os.environ.get("HS_CLI_SHIM_TIMEOUT", "180"))
+
+    stdin_b64 = ""
+    if not sys.stdin.isatty():
+        try:
+            raw = sys.stdin.buffer.read()
+            if raw:
+                stdin_b64 = base64.b64encode(raw).decode("ascii")
+        except OSError:
+            pass
+
+    payload = json.dumps({
+        "cmd": cmd,
+        "argv": sys.argv[1:],
+        "stdin_b64": stdin_b64,
+    }).encode("utf-8")
+
+    # Never route internal hs-net sidecar calls through HTTPS_PROXY/HTTP_PROXY.
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    req = urllib.request.Request(
+        url,
+        data=payload,
+        headers={"Content-Type": "application/json"},
+        method="POST",
+    )
+    try:
+        with opener.open(req, timeout=timeout) as resp:
+            data = json.loads(resp.read().decode("utf-8"))
+    except urllib.error.HTTPError as exc:
+        body = exc.read().decode("utf-8", errors="replace").strip()
+        try:
+            err = json.loads(body).get("error") or body
+        except Exception:
+            err = body or str(exc)
+        sys.stderr.write(f"{cmd} (sidecar): HTTP {exc.code}: {err}\n")
+        return 1
+    except Exception as exc:
+        sys.stderr.write(f"{cmd} (sidecar unreachable at {url}): {exc}\n")
+        return 127
+
+    out_b64 = data.get("stdout_b64")
+    err_b64 = data.get("stderr_b64")
+    if out_b64:
+        sys.stdout.buffer.write(base64.b64decode(out_b64))
+        sys.stdout.buffer.flush()
+    elif data.get("stdout"):
+        sys.stdout.write(data["stdout"])
+        sys.stdout.flush()
+    if err_b64:
+        sys.stderr.buffer.write(base64.b64decode(err_b64))
+        sys.stderr.buffer.flush()
+    elif data.get("stderr"):
+        sys.stderr.write(data["stderr"])
+        sys.stderr.flush()
+    return int(data.get("exit_code", 0))
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

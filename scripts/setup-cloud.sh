@@ -21,7 +21,8 @@
 #   --kit REF             Kit reference (default: mcavage/hermes-signal:latest)
 #   --allow-network HOST  Extra host[:port] the sandbox may reach (repeatable). Some
 #                         organizations only accept a sandbox's own rules at create
-#   --no-browser          Disable the Chromium container for leaner pulls/RAM
+#   --browser MODE        Browser mode: chromium (default) | lightpanda | false
+#   --no-browser          Disable the browser container (alias for --browser false)
 #   --signal-mode MODE    note-to-self (default) | all
 #   --skills-repo URL     Optional agentskills.io Git repo URL
 #   --skills-ref REF      Optional branch/tag for --skills-repo
@@ -162,6 +163,7 @@ while [ "$#" -gt 0 ]; do
     --ttl)            SANDBOX_TTL="${2:?--ttl requires a value}"; shift 2 ;;
     --kit)            SANDBOX_KIT="${2:?--kit requires a value}"; shift 2 ;;
     --allow-network)  ALLOW_NETWORK+=("${2:?--allow-network requires a host}"); shift 2 ;;
+    --browser)        BROWSER="${2:?--browser requires chromium|lightpanda|false}"; shift 2 ;;
     --no-browser)     BROWSER="false"; shift ;;
     --signal-mode)    SIGNAL_MODE="${2:?--signal-mode requires note-to-self|all}"; shift 2 ;;
     --skills-repo)    SKILLS_REPO="${2:?--skills-repo requires a URL}"; shift 2 ;;
@@ -178,6 +180,11 @@ while [ "$#" -gt 0 ]; do
     *) die "unknown option: $1 (see --help)" ;;
   esac
 done
+
+case "$BROWSER" in
+  true|chromium|lightpanda|false) ;;
+  *) die "--browser must be 'chromium', 'lightpanda', or 'false' (got '$BROWSER')" ;;
+esac
 
 case "$SIGNAL_MODE" in
   note-to-self|all) ;;
@@ -323,8 +330,8 @@ if [ "$WAIT_READY" = 1 ]; then
   else
     t0=$SECONDS
     sbx --cloud exec "$SANDBOX_NAME" /opt/hermes-signal/bin/hermes-containers ensure >/dev/null
-    if [ "$BROWSER" = "true" ]; then
-      ok "containers up: hs-hermes, hs-signal, hs-browser ($((SECONDS - t0))s)"
+    if [ "$BROWSER" != "false" ]; then
+      ok "containers up: hs-hermes, hs-signal, hs-browser ($BROWSER) ($((SECONDS - t0))s)"
     else
       ok "containers up: hs-hermes, hs-signal ($((SECONDS - t0))s)"
     fi
